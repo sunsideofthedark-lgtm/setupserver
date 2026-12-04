@@ -70,15 +70,16 @@ Arbeitsverzeichnis ein Verzeichnis an.
 
 ### Menü
 
-Start ohne Argumente öffnet ein Menü mit vier Punkten:
+Start ohne Argumente öffnet ein Menü mit fünf Punkten:
 
 ```
-  28 Module verfügbar.
+  30 Module verfügbar.
 
   1. Komplettes Setup      alle Module in Ausführungsreihenfolge
   2. Modulare Auswahl    einzelne Schritte selbst wählen
   3. Nur prüfen          Zustand prüfen, nichts ändern (Audit)
   4. Beenden
+  5. Web-Oberfläche      Auswahl im Browser (nur lokal/private IP)
 ```
 
 Bei Punkt 2 wird jedes Modul mit Nummer und Kurzbeschreibung gelistet.
@@ -94,6 +95,51 @@ Welche Module ausführen?
 
 Ohne Terminal (cron, Ansible, CI) startet das Menü nicht — der Lauf bricht
 dann ab und verweist auf `--modules` bzw. `--non-interactive`, statt zu hängen.
+
+### Die zwei Bedienwege
+
+Es gibt zwei Wege zum Setup — beide starten dasselbe Skript:
+
+| Weg | Aufruf | Oberfläche |
+|---|---|---|
+| **Konsole** | `sudo bash setup.sh` | Vollbild-Oberfläche (TUI) bzw. Textmenü |
+| **Browser** | `sudo bash setup.sh --gui` | Web-Oberfläche auf `127.0.0.1:8443` |
+
+Die Vollbild-Oberfläche ist der Default, sobald ein Terminal zur Verfügung
+steht. Wer lieber im Browser klickt, nimmt `--gui`; Punkt 5 im Textmenü
+startet dieselbe Web-Oberfläche.
+
+#### Web-Oberfläche (`--gui`)
+
+`--gui` startet einen lokalen Webserver (`gui/server.py`), der die Modulliste
+und alle Schalter aus der Konfiguration liest und das Setup mit der gewählten
+Einstellung startet. Die Ausgabe läuft live in die Seite.
+
+```bash
+sudo bash setup.sh --gui                       # 127.0.0.1:8443
+sudo bash setup.sh --gui --gui-port 9000       # anderer Port
+sudo bash setup.sh --gui --gui-bind 10.0.0.5   # private Adresse (NetBird-IP)
+```
+
+**Sicherheitsregeln.** Der Server führt das Setup als root aus und darf
+deshalb nur auf `127.0.0.1` oder einer privaten Adresse lauschen. Eine Bindung
+an `0.0.0.0` oder eine öffentliche IP wird **verweigert** (Exit 2). Zusätzlich
+gilt ein Zugriffstoken: es wird beim Start ausgegeben und muss in der URL
+mitgeschickt werden, sonst antwortet der Server mit 403. Für den Zugriff von
+einem anderen Rechner:
+
+```bash
+ssh -L 8443:127.0.0.1:8443 <benutzer>@<server>
+```
+
+Secrets (Zot-API-Key, Komodo-Passkey, Tailscale-Auth-Key …) werden **nicht**
+in der Konfigurationsdatei gespeichert, sondern in der Oberfläche eingegeben
+und über die Umgebung an den Kindprozess gereicht — nie über die
+Argumentliste, die sonst unter `/proc/<pid>/cmdline` lesbar wäre.
+
+Voraussetzung ist `python3` (aus den Paketquellen des Servers). Die
+Oberfläche liegt unter `setupv4/gui/` und wird bei der Selbstinstallation
+mit nach `/opt/serversetup/gui/` kopiert.
 
 ### Terminal-Oberfläche
 
@@ -117,8 +163,11 @@ Terminal). Ohne Terminal (cron, Ansible, CI) läuft der klassische Textpfad.
 
   5 von 15 Paketen ausgewählt · 13 Systemmodule laufen immer mit
 
-  ↑↓ bewegen · Leertaste umschalten · Enter bestätigen · q abbrechen
+  ↑↓ bewegen · Leertaste umschalten · Enter bestätigen · g Web-Oberfläche · q abbrechen
 ```
+
+Die Taste **g** startet die Web-Oberfläche statt des Konsolen-Wegs — so
+lässt sich der Bedienweg auch aus der Vollbild-Oberfläche heraus wechseln.
 
 **Phase 2 — Ausführung.** Ein Live-Dashboard mit Fortschrittsbalken, der
 Tabelle aller Module und einem Logfenster:
@@ -208,6 +257,10 @@ Die Softwaremodule, die nicht angehakt sind, erscheinen im Modulplan als
 | `--init` | Startkonfiguration `config/setup.conf` erzeugen |
 | `--tui` | Terminal-Oberfläche erzwingen |
 | `--no-tui` | Klassische Textausgabe statt der Oberfläche |
+| `--gui` | Web-Oberfläche im Browser starten (nur `127.0.0.1` oder private IP) |
+| `--gui-bind <addr>` | Adresse der Web-Oberfläche (Standard `127.0.0.1`) |
+| `--gui-port <port>` | Port der Web-Oberfläche (Standard `8443`) |
+| `--mesh <vpn>` | VPN-First: `netbird` oder `tailscale` — Mesh zuerst, dann Bindung |
 | `--no-profile` | Server-Profil ignorieren |
 | `--no-relocate` | Nicht nach `/opt/serversetup` umziehen |
 | `DEBUG=1` | Ausführliche Debug-Ausgabe |
@@ -441,6 +494,77 @@ An eine bestimmte Adresse gebunden (nur im Mesh erreichbar, unkritisch):
 Ausnahme: Dienste, die wirklich aus dem Internet erreichbar sein müssen —
 etwa der Pangolin-Newt für deine öffentlichen Domains — bleiben auf allen
 Adressen. Die schützt dann die Anwendung selbst (TLS, Authentifizierung).
+
+---
+
+## VPN-First: erst das Mesh, dann die Bindung
+
+Der sicherste Weg, einen frisch aufgesetzten Server zu betreiben, ist die
+Reihenfolge **erst das Mesh, dann die Bindung**. Das Setup richtet zuerst
+Tailscale oder NetBird ein, prüft, dass der Tunnel wirklich steht, und
+bindet **danach** den SSH-Server auf die Mesh-IP. Damit ist der Server von
+Beginn an nicht öffentlich erreichbar.
+
+Zwei Module arbeiten zusammen:
+
+| Modul | Aufgabe |
+|---|---|
+| `mesh-vpn` (65) | Installiert NetBird/Tailscale, verbindet, **prüft** den Tunnel |
+| `mesh-bind` (66) | Bindet `sshd` per `ListenAddress` auf die Mesh-IP |
+
+### Der Weg
+
+```bash
+# Kurzform: setzt MESH_VPN und MESH_BIND=true
+sudo bash setup.sh --mesh netbird
+sudo bash setup.sh --mesh tailscale
+
+# Ausführlich über die Config
+sudo bash setup.sh --config config/setup.conf
+```
+
+In der Config:
+
+```bash
+MESH_VPN="netbird"       # "netbird", "tailscale" oder leer (kein Profil)
+MESH_BIND=true           # SSH danach nur noch auf der Mesh-IP
+MESH_ROLLBACK_SECONDS=600
+MESH_VPN_HOST=""         # Management-Server für die Erreichbarkeitsprüfung
+```
+
+### Die Schutzmechanismen
+
+**Guard vor der Bindung.** `mesh-vpn` bricht mit Exit 2 ab, wenn der Tunnel
+nicht steht — die Interface-IP fehlt, die Management-Verbindung meldet nicht
+`Connected`, oder der Ping durch den Tunnel geht nicht durch. In dem Fall
+läuft `mesh-bind` gar nicht erst, und **der Server bleibt auf allen
+Interfaces erreichbar**. Ein fehlgeschlagener Mesh-Aufbau macht den Server
+also nicht unerreichbar — er lässt ihn erreichbar.
+
+**Rollback-Timer.** Vor der Bindung startet das Setup einen systemd-Timer
+(`setupv4-mesh-rollback`), der nach `MESH_ROLLBACK_SECONDS` (Standard 600
+Sekunden) prüft, ob die Mesh-IP noch steht. Wenn nicht — etwa weil der
+Mesh-Agent abgestürzt ist — nimmt der Timer die Bindung selbständig zurück
+und der Server ist wieder über alle Interfaces erreichbar. Das Skript dazu
+liegt unter `/var/backups/serversetup/mesh-rollback/rollback.sh`. Wer die
+Umstellung bestätigt hat, deaktiviert den Timer:
+
+```bash
+sudo systemctl stop setupv4-mesh-rollback.timer
+```
+
+**Firewall.** Die SSH-Regel wird zusätzlich auf das Mesh-Netz eingeschränkt:
+`10.0.0.0/8` für NetBird, `100.64.0.0/10` für Tailscale.
+
+### Secrets
+
+Tailscale-Auth-Key und NetBird-Setup-Key sind Secrets. Sie gehören **nicht**
+in die Config-Datei, sondern in die Umgebung oder über `--set`:
+
+```bash
+TAILSCALE_AUTH_KEY=... sudo -E bash setup.sh --mesh tailscale
+NETBIRD_SETUP_KEY=... NETBIRD_MGMT_URL=https://... sudo -E bash setup.sh --mesh netbird
+```
 
 ---
 

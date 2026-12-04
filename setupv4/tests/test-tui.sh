@@ -327,9 +327,13 @@ assert_contains "$TUI_STREAM_INHALT" "[DRY-RUN]" \
 assert_contains "$TUI_STREAM_INHALT" "TROCKENLAUF" \
     "Der Lauf wurde als Trockenlauf gefuehrt"
 
-# Das Setup lief im eigenen SETUP_HOME der Sandbox, nicht unter /opt.
-assert_contains "$TUI_LAUF_OUTPUT" "Installiere nach $SANDBOX_HOME" \
+# Das Setup blieb in der Sandbox und nicht unter /opt. Im Trockenlauf wird
+# bewusst NICHT verlagert - das Loeschen und Ersetzen der Bibliotheken waere
+# eine Aenderung am System, genau das, was der Trockenlauf nicht tut.
+assert_contains "$TUI_LAUF_OUTPUT" "$SANDBOX_HOME" \
     "Das Setup laeuft im eigenen SETUP_HOME"
+assert_not_contains "$TUI_LAUF_OUTPUT" "Installiere nach /opt/serversetup" \
+    "Es wird nicht nach /opt/serversetup verlagert"
 
 # Die Sicherungen landen im Backup-Verzeichnis der Sandbox.
 if [ -d "$SANDBOX_BACKUPS" ]; then

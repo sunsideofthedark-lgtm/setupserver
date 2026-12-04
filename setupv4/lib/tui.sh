@@ -27,12 +27,27 @@ TUI_COLS=80
 TUI_KEY=""
 TUI_CHILD_PID=""
 TUI_ENTERED=0
+TUI_ABORTED=0
+
+# Die Namen der Kopplungs-Variablen stehen an EINER Stelle im Hauptscript
+# (setup.sh). Hier werden sie nur uebernommen - so kann ein Tippfehler nicht
+# dazu fuehren, dass der Elternprozess und das Kindprozess verschiedene Namen
+# verwenden. Das Kind wuerde sich dann nicht als Kind erkennen und selbst
+# die Oberflaeche starten - eine Endlosschleife im Kindprozess.
+TUI_CHILD_ENV="${TUI_CHILD_ENV:-SETUPV4_TUI_CHILD}"
+TUI_LOG_ENV="${TUI_LOG_ENV:-TUI_LOG}"
+TUI_PROGRESS_ENV="${TUI_PROGRESS_ENV:-TUI_PROGRESS}"
 
 # Die Pfade vom Elternprozess uebernehmen. Das Kindprozess erbt sie aus der
 # Umgebung - sie duerfen hier NICHT auf leer gesetzt werden, sonst verliert
 # das Kind seine Fortschrittsdatei, bevor es die Module startet.
-TUI_LOG="${TUI_LOG:-}"
-TUI_PROGRESS="${TUI_PROGRESS:-}"
+TUI_LOG="${!TUI_LOG_ENV:-}"
+TUI_PROGRESS="${!TUI_PROGRESS_ENV:-}"
+
+# Wo die Logdateien liegen. Normalerweise ist das das Logverzeichnis des
+# Setup (LOG_DIR); im Trockenlauf kann der Programmcode am Aufrufort liegen,
+# waehrend die Logs am Zielort bleiben.
+TUI_LOG_DIR="${LOG_DIR:-${SETUP_DIR:-.}/logs}"
 
 # UTF-8-Zeichen für den Fortschrittsbalken. Auf einer Nicht-UTF-8-Konsole
 # werden ASCII-Zeichen genommen - sonst wird der Balken unlesbar.
@@ -47,6 +62,23 @@ TUI_MARK_ERR="✗"
 # --- Umgebung ---
 tui_init_env() {
     local charmap
+
+    # Fuer die Zeichenzahl im Logfenster wird eine Multibyte-Locale
+    # gebraucht: in C/POSIX schneidet "${zeile:0:n}" mitten in einem
+    # UTF-8-Zeichen. Ist das System auf C/POSIX, wird eine vorhandene
+    # UTF-8-Locale gesetzt.
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        ""|C|POSIX)
+            local utf8
+            for utf8 in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+                if locale -a 2>/dev/null | grep -qi "^${utf8}$"; then
+                    export LC_ALL="$utf8"
+                    break
+                fi
+            done
+            ;;
+    esac
+
     charmap="$(locale charmap 2>/dev/null)"
 
     case "$charmap" in
@@ -101,7 +133,10 @@ tui_size() {
         ''|*[!0-9]*) cols=80 ;;
     esac
 
-    [ "$lines" -lt 12 ] && lines=12
+    # Das Layout braucht rund 20 Zeilen (Kopf, Balken, Modultabelle,
+    # Logfenster, Fusszeile). Mit weniger Zeilen fallen Logfenster und
+    # Fusszeile ineinander - deshalb wird die Untergrenze angehoben.
+    [ "$lines" -lt 20 ] && lines=20
     [ "$cols" -lt 60 ] && cols=60
 
     TUI_LINES="$lines"
@@ -200,6 +235,7 @@ tui_box_line() {
 # Schreibt die Auswahl direkt in die Schalter-Variablen. Rückgabe:
 #   0 - Auswahl bestätigt
 #   1 - abgebrochen
+#   2 - die Web-Oberfläche soll statt der Konsole starten
 tui_select_software() {
     local -a ids=() names=() switches=()
     local entry id name sw cursor=0 count=0
@@ -282,11 +318,21 @@ tui_select_software() {
 
         tui_at "$TUI_LINES" 1
         tui_clear_line
-        printf '  %s↑↓ bewegen · Leertaste umschalten · Enter bestätigen · q abbrechen%s' \
+        printf '  %s↑↓ bewegen · Leertaste umschalten · Enter bestätigen · g Web-Oberfläche · q abbrechen%s' \
             "$C_DIM" "$C_RESET"
 
         # --- Eingabe ---
-        tui_read_key || continue
+        if ! tui_read_key; then
+            # Ist stdin umgeleitet oder geschlossen, gibt es keine Taste
+            # mehr. Ohne diese Pruefung zeichnet die Schleife endlos neu
+            # (4x pro Sekunde) und Phase 1 endet nie.
+            if [ ! -t 0 ]; then
+                tui_alt_off
+                error "Keine Eingabe mehr verfügbar (stdin geschlossen) - Auswahl abgebrochen."
+                return 1
+            fi
+            continue
+        fi
 
         case "$TUI_KEY" in
             UP)
@@ -309,6 +355,11 @@ tui_select_software() {
                 # Enter: bestätigen.
                 tui_alt_off
                 return 0
+                ;;
+            g|G)
+                # Der zweite Bedienweg: die Auswahl passiert im Browser.
+                tui_alt_off
+                return 2
                 ;;
             q|Q)
                 tui_alt_off
@@ -369,18 +420,22 @@ tui_run_child() {
         child_args+=("--set" "$pair")
     done
 
-    TUI_LOG="$SETUP_DIR/logs/tui-stream.log"
-    TUI_PROGRESS="$SETUP_DIR/logs/tui-progress.log"
-    mkdir -p "$SETUP_DIR/logs" 2>/dev/null || true
+    TUI_LOG="$TUI_LOG_DIR/tui-stream.log"
+    TUI_PROGRESS="$TUI_LOG_DIR/tui-progress.log"
+    mkdir -p "$TUI_LOG_DIR" 2>/dev/null || true
     : > "$TUI_LOG" 2>/dev/null
     : > "$TUI_PROGRESS" 2>/dev/null
 
     # Das Kind erbt die Umgebung - damit stehen die Schalter der Auswahl
-    # aus Phase 1 zur Verfuegung.
-    export TUI_LOG TUI_PROGRESS
-    export SETUPV4_TUI_CHILD=1
+    # aus Phase 1 zur Verfuegung. Die Namen der Kopplungs-Variablen stehen
+    # an einer Stelle (setup.sh) - siehe TUI_CHILD_ENV oben.
+    export "$TUI_LOG_ENV=$TUI_LOG"
+    export "$TUI_PROGRESS_ENV=$TUI_PROGRESS"
+    export "$TUI_CHILD_ENV=1"
 
-    bash "$SETUP_HOME/setup.sh" "${child_args[@]}" > "$TUI_LOG" 2>&1 &
+    # Das Kind startet vom Ort, an dem der Programmcode tatsaechlich liegt.
+    # Im Trockenlauf ist das nicht $SETUP_HOME, sondern der Aufrufort.
+    bash "$SETUP_DIR/setup.sh" "${child_args[@]}" > "$TUI_LOG" 2>&1 &
     TUI_CHILD_PID=$!
 
     tui_size
@@ -388,7 +443,7 @@ tui_run_child() {
 
     started="$(date +%s)"
 
-    while kill -0 "$TUI_CHILD_PID" 2>/dev/null; do
+    while kill -0 "$TUI_CHILD_PID" 2>/dev/null && [ "$TUI_ABORTED" != "1" ]; do
         # --- Modulplan des Kindes uebernehmen ---
         # Das Kind entscheidet, welche Module laufen - der Elternprozess
         # kennt diese Liste erst, wenn sie im Plan steht.
@@ -518,7 +573,8 @@ tui_run_child() {
             # Sehr lange Zeilen kuerzen, damit sie das Layout nicht sprengen.
             printf '  %s' "${logline:0:$((TUI_COLS - 4))}"
             lrow=$((lrow + 1))
-        done < <(tail -n "$log_lines" "$TUI_LOG" 2>/dev/null)
+        done < <(tail -n "$log_lines" "$TUI_LOG" 2>/dev/null \
+                 | sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g')
 
         # Restliche Logzeilen leeren (das Log kann kuerzer werden)
         while [ "$lrow" -lt $((TUI_LINES - 1)) ]; do
@@ -597,6 +653,26 @@ tui_run_child() {
         done
     fi
 
+    # Ein Fehler des Kindprozesses muss in der Abschlusskarte stehen.
+    # Ohne diesen Block meldete die Karte bei einem Abbruch des Kindes
+    # (z. B. "--modules doesnotexist") "0/0/0" und keine Fehlerangabe.
+    if [ "$rc" -ne 0 ]; then
+        printf '\n  %s%sDas Setup wurde mit Exit-Code %s beendet.%s\n' \
+            "$C_RED" "$TUI_MARK_ERR" "$rc" "$C_RESET"
+        printf '\n  %sLetzte Meldungen des Kindprozesses:%s\n' "$C_DIM" "$C_RESET"
+        local logline shown=0
+        while IFS= read -r logline; do
+            logline="$(printf '%s' "$logline" | sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g')"
+            [ -z "$logline" ] && continue
+            printf '    %s\n' "$logline"
+            shown=$((shown + 1))
+            [ "$shown" -ge 10 ] && break
+        done < <(tail -n 10 "$TUI_LOG" 2>/dev/null)
+        if [ "$shown" -eq 0 ]; then
+            printf '    (kein Log des Kindprozesses vorhanden)\n'
+        fi
+    fi
+
     printf '\n  Log: %s\n' "$LOGFILE"
     printf '  %sNeustart prüfen: sudo bash setup.sh --check-reboot%s\n\n' "$C_DIM" "$C_RESET"
 
@@ -606,7 +682,11 @@ tui_run_child() {
 # --- Gesamtablauf (TUI) ---
 # Beendet den Kindprozess, falls er noch laeuft. Wird aus dem Trap gerufen:
 # ein laufendes Kind wuerde das Setup sonst im Hintergrund weiterfuehren.
+#
+# TUI_ABORTED beendet zusaetzlich die Dashboard-Schleife: nach dem Trap
+# wuerde sie weiterlaufen und in den normalen Bildschirmpuffer zeichnen.
 tui_kill_child() {
+    TUI_ABORTED=1
     [ -n "$TUI_CHILD_PID" ] || return 0
     kill "$TUI_CHILD_PID" 2>/dev/null
     wait "$TUI_CHILD_PID" 2>/dev/null
@@ -616,12 +696,16 @@ tui_kill_child() {
 
 tui_main() {
     local rc=0
+    local tui_select_rc=0
 
     tui_init_env
 
     if ! tui_available; then
+        # Rueckgabewert 2 = "kein Terminal": der Aufrufer (setup.sh) faehrt
+        # dann den klassischen Textpfad weiter. Ein Abbruch mit Exit 1
+        # wuerde den Lauf abbrechen, obwohl der Textpfad laufen koennte.
         warning "Kein Terminal für die Oberfläche - der klassische Textpfad läuft."
-        return 1
+        return 2
     fi
 
     # Bricht der Benutzer mit Strg+C ab, muss der alternative Bildschirmpuffer
@@ -632,11 +716,29 @@ tui_main() {
     # das Setup auf dem Server fortfuehren, waehrend der Benutzer schon
     # abgebrochen hat.
     trap 'tui_kill_child; tui_alt_off' EXIT INT TERM
+    # Eine Aenderung der Fenstergroesse waehrend des Laufs wird uebernommen:
+    # ohne diesen Trap bliebe das Layout auf der alten Groesse stehen.
+    trap 'tui_size' WINCH
 
     # Phase 1: Software auswählen
-    if ! tui_select_software; then
+    tui_select_software
+    tui_select_rc=$?
+
+    if [ "$tui_select_rc" = "2" ]; then
+        # Der Benutzer will die Web-Oberflaeche. Sie ersetzt den Konsole-Weg
+        # vollstaendig - der Setup-Kindprozess wird nicht gestartet.
+        trap - EXIT INT TERM WINCH
+        if ! declare -f run_gui >/dev/null 2>&1; then
+            error "Die Web-Oberflaeche steht in diesem Aufruf nicht zur Verfuegung."
+            return 1
+        fi
+        run_gui
+        return $?
+    fi
+
+    if [ "$tui_select_rc" -ne 0 ]; then
         skip "Abgebrochen - es wurde nichts geändert."
-        trap - EXIT INT TERM
+        trap - EXIT INT TERM WINCH
         return 0
     fi
 
@@ -656,11 +758,17 @@ tui_main() {
         done
     done < <(software_module_list)
 
+    # Die Auswahl zurueckschreiben - mit derselben Rueckfrage wie im
+    # klassischen Textpfad. Das Kind bekommt die Auswahl zusaetzlich als
+    # --set mit (--set hat die hoechste Prioritaet), die Datei sorgt dafuer,
+    # dass der naechste Lauf genauso startet.
+    config_save_software_selection || warning "Die Software-Auswahl konnte nicht gespeichert werden."
+
     # Phase 2: Setup als Kindprozess starten und das Dashboard zeigen
     tui_run_child "$@"
     rc=$?
 
-    trap - EXIT INT TERM
+    trap - EXIT INT TERM WINCH
     tui_alt_off
 
     return $rc

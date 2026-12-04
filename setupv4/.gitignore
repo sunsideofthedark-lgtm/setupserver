@@ -13,3 +13,7 @@ config/servers/*.conf
 # auf dem Zielsystem unter /var/backups/serversetup - im Repository können
 # aber .bak-Dateien entstehen.
 *.bak
+
+# Bytecode der Web-Oberflaeche - ein Bauartefakt, kein Quelltext.
+__pycache__/
+*.pyc

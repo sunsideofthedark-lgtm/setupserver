@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>setupv4 - Server-Setup</title>
+<style>
+  :root {
+    --bg: #0f1419;
+    --panel: #171d24;
+    --panel-2: #1e262f;
+    --line: #2a3440;
+    --text: #dbe3ec;
+    --dim: #8494a6;
+    --accent: #4da3ff;
+    --ok: #3fbf7f;
+    --warn: #e0a33a;
+    --err: #e5646d;
+    --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    border-bottom: 1px solid var(--line);
+    padding: 18px 28px;
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  header h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: .2px; }
+  header .meta { color: var(--dim); font-size: 13px; }
+  header .meta code { color: var(--accent); }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 28px 60px; }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 18px;
+  }
+  section > h2 {
+    margin: 0 0 4px;
+    font-size: 14px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .8px;
+    color: var(--dim);
+  }
+  section > p.hint { margin: 0 0 14px; color: var(--dim); font-size: 13px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  label.field { display: block; }
+  label.field span { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%;
+    padding: 8px 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--text);
+    font: inherit;
+  }
+  input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .software { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .item {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 10px 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .item:hover { border-color: #3a4a5c; }
+  .item input { margin-top: 3px; accent-color: var(--accent); width: 16px; height: 16px; }
+  .item .name { font-weight: 600; }
+  .item .desc { color: var(--dim); font-size: 12.5px; margin-top: 2px; }
+  .item .tag {
+    font-size: 11px; color: var(--dim); border: 1px solid var(--line);
+    border-radius: 4px; padding: 1px 6px; margin-left: 6px; font-weight: 400;
+  }
+  .modules { display: grid; gap: 4px; font-size: 13px; }
+  .modules .row {
+    display: grid; grid-template-columns: 60px 1fr 150px 90px;
+    gap: 12px; padding: 6px 10px; border-bottom: 1px solid #222b35;
+  }
+  .modules .row.base { color: var(--dim); }
+  .modules .row:last-child { border-bottom: 0; }
+  .modules .ord { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .modules .cat { color: var(--dim); }
+  .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  button {
+    font: inherit; font-weight: 600; padding: 10px 18px;
+    border-radius: 6px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--text); cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #08111c; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button:not(:disabled):hover { filter: brightness(1.08); }
+  .status { color: var(--dim); font-size: 13px; }
+  .status.run { color: var(--warn); }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  #log {
+    background: #0b0f14; border: 1px solid var(--line); border-radius: 6px;
+    padding: 12px 14px; height: 340px; overflow: auto;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap; word-break: break-word; color: #c6d0db;
+  }
+  #log:empty::before { content: "Noch keine Ausgabe."; color: var(--dim); }
+  .err-box {
+    background: #2a1a1d; border: 1px solid #5b2c33; color: #ffb3ba;
+    border-radius: 6px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px;
+  }
+  .hidden { display: none; }
+  @media (max-width: 700px) {
+    .modules .row { grid-template-columns: 50px 1fr; }
+    .modules .cat, .modules .stat { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>setupv4</h1>
+  <div class="meta">
+    Server <code id="host">…</code> · Setup-Verzeichnis <code id="home">…</code>
+  </div>
+</header>
+
+<main>
+  <div id="loaderr" class="err-box hidden"></div>
+
+  <section>
+    <h2>Grunddaten</h2>
+    <p class="hint">Diese Werte gehen als Konfiguration in den Lauf. Leer lassen
+      bedeutet: das Setup fragt nicht nach und bricht ab, wenn ein Wert nötig ist.</p>
+    <div class="grid">
+      <label class="field"><span>Admin-Benutzer</span>
+        <input type="text" id="v_ADMIN_USER" placeholder="z. B. sugo" autocomplete="off"></label>
+      <label class="field"><span>SSH-Port</span>
+        <input type="number" id="v_SSH_PORT" placeholder="2222" min="1" max="65535"></label>
+      <label class="field"><span>Server-Hostname</span>
+        <input type="text" id="v_SERVER_HOSTNAME" placeholder="leer = behalten" autocomplete="off"></label>
+      <label class="field"><span>Zeitzone</span>
+        <input type="text" id="v_TIMEZONE" placeholder="Europe/Vienna" autocomplete="off"></label>
+    </div>
+  </section>
+
+  <section>
+    <h2>Mesh-VPN</h2>
+    <p class="hint">VPN-First: das Mesh wird zuerst eingerichtet. Steht der Tunnel
+      danach nachweislich, bindet sich SSH auf die Mesh-IP - der Server ist
+      dann nicht mehr öffentlich erreichbar. Bleibt der Tunnel aus, bricht das
+      Setup ab und der Server bleibt erreichbar.</p>
+    <div class="grid">
+      <label class="field"><span>Mesh</span>
+        <select id="v_MESH_VPN">
+          <option value="">kein Mesh-Profil</option>
+          <option value="netbird">NetBird</option>
+          <option value="tailscale">Tailscale</option>
+        </select></label>
+      <label class="field"><span>An die Mesh-IP binden</span>
+        <select id="v_MESH_BIND">
+          <option value="false">nein - auf allen Interfaces erreichbar</option>
+          <option value="true">ja - SSH nur noch auf der Mesh-IP</option>
+        </select></label>
+      <label class="field"><span>Rollback nach (Sekunden)</span>
+        <input type="number" id="v_MESH_ROLLBACK_SECONDS" placeholder="600" min="30" max="86400"></label>
+      <label class="field"><span>Management-Server für die Prüfung</span>
+        <input type="text" id="v_MESH_VPN_HOST" placeholder="leer = aus dem Profil" autocomplete="off"></label>
+    </div>
+  </section>
+
+  <section>
+    <h2>Software</h2>
+    <p class="hint">Nur die installierbare Software ist wählbar. Die Systemmodule
+      laufen in jedem Fall mit.</p>
+    <div class="software" id="software"></div>
+  </section>
+
+  <section>
+    <h2>Geheimnisse</h2>
+    <p class="hint">Optional. Die Werte werden als Umgebungsvariable an das Setup
+      übergeben und erscheinen weder im Log noch in der Prozessliste.</p>
+    <div class="grid">
+      <label class="field"><span>SSH-Key-Passphrase (leer = ohne)</span>
+        <input type="password" id="s_PASSPHRASE" autocomplete="new-password"></label>
+      <label class="field"><span>NetBird Setup-Key</span>
+        <input type="password" id="s_NETBIRD_SETUP_KEY" autocomplete="new-password"></label>
+      <label class="field"><span>Tailscale Auth-Key</span>
+        <input type="password" id="s_TAILSCALE_AUTH_KEY" autocomplete="new-password"></label>
+      <label class="field"><span>Zot API-Key</span>
+        <input type="password" id="s_ZOT_API_KEY" autocomplete="new-password"></label>
+      <label class="field"><span>Git-Token GitHub</span>
+        <input type="password" id="s_GIT_SSH_TOKEN_GITHUB" autocomplete="new-password"></label>
+    </div>
+  </section>
+
+  <section>
+    <h2>Alle Module</h2>
+    <p class="hint">Die Reihenfolge ist fest durch die Ordnungsnummer der Module.</p>
+    <div class="modules" id="modules"></div>
+  </section>
+
+  <section>
+    <h2>Ausführung</h2>
+    <div class="actions">
+      <button class="primary" id="start">Setup starten</button>
+      <button id="stop" disabled>Abbrechen</button>
+      <label class="item" style="padding:8px 12px">
+        <input type="checkbox" id="dryrun">
+        <div><div class="name">Trockenlauf</div>
+        <div class="desc">Nichts ändern, nur anzeigen, was passieren würde.</div></div>
+      </label>
+      <span class="status" id="status">Bereit.</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN = new URLSearchParams(location.search).get("token") || "";
+  var state = { config: null, running: false, source: null };
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function setStatus(text, cls) {
+    var el = $("status");
+    el.textContent = text;
+    el.className = "status" + (cls ? " " + cls : "");
+  }
+
+  function showError(msg) {
+    var box = $("loaderr");
+    box.textContent = msg;
+    box.classList.remove("hidden");
+  }
+
+  function api(path, options) {
+    var opts = options || {};
+    opts.headers = Object.assign({ "X-Setup-Token": TOKEN }, opts.headers || {});
+    if (opts.body && typeof opts.body !== "string") {
+      opts.body = JSON.stringify(opts.body);
+      opts.headers["Content-Type"] = "application/json";
+    }
+    return fetch(path + (path.indexOf("?") < 0 ? "?" : "&") + "token=" +
+                 encodeURIComponent(TOKEN), opts)
+      .then(function (r) { return r.json(); });
+  }
+
+  function renderSoftware(modules) {
+    var box = $("software");
+    box.innerHTML = "";
+    modules.filter(function (m) { return m.category === "software"; })
+      .forEach(function (m) {
+        var sw = (m.switches || "").trim().split(/\s+/).filter(Boolean);
+        var label = document.createElement("label");
+        label.className = "item";
+        label.innerHTML =
+          '<input type="checkbox" data-module="' + esc(m.id) + '">' +
+          '<div><div class="name">' + esc(m.name) +
+          '<span class="tag">' + esc(m.id) + '</span></div>' +
+          '<div class="desc">' + esc(m.desc) + '</div></div>';
+        box.appendChild(label);
+        var input = label.querySelector("input");
+        input.addEventListener("change", function () { applySwitch(sw, input.checked); });
+      });
+  }
+
+  // Ein Modul kann mehrere Schalter haben (z. B. die Werkzeuggruppe). Sie
+  // werden gemeinsam geschaltet - das entspricht dem Verhalten des Menues.
+  function applySwitch(switches, on) {
+    if (!state.config) return;
+    switches.forEach(function (s) { state.config.switches[s] = on; });
+  }
+
+  function renderModules(modules) {
+    var box = $("modules");
+    box.innerHTML = "";
+    modules.forEach(function (m) {
+      var row = document.createElement("div");
+      row.className = "row" + (m.category === "software" ? "" : " base");
+      row.innerHTML =
+        '<span class="ord">' + esc(m.order) + '</span>' +
+        '<span>' + esc(m.name) + '<span class="tag">' + esc(m.id) + '</span></span>' +
+        '<span class="cat">' + esc(m.category === "software" ? "Software" : "System") + '</span>' +
+        '<span class="stat" data-stat="' + esc(m.id) + '">–</span>';
+      box.appendChild(row);
+    });
+  }
+
+  function loadConfig() {
+    return api("/api/config").then(function (data) {
+      if (data.error) { showError(data.error); return; }
+      state.config = data;
+      $("host").textContent = data.host || "unbekannt";
+      $("home").textContent = data.home || "";
+      var modules = (data.modules || []).slice().sort(function (a, b) {
+        return a.order - b.order;
+      });
+      renderSoftware(modules);
+      renderModules(modules);
+
+      // Die Schalter aus der Konfiguration in die Checkliste uebernehmen.
+      modules.forEach(function (m) {
+        var sw = (m.switches || "").trim().split(/\s+/).filter(Boolean);
+        if (!sw.length) return;
+        var on = sw.some(function (s) { return data.switches && data.switches[s]; });
+        var input = document.querySelector('input[data-module="' + m.id + '"]');
+        if (input) input.checked = on;
+      });
+
+      // Die Text- und Zahlenschluessel vorbelegen. Ohne das zeigte die
+      // Oberflaeche z. B. MESH_VPN immer als "kein Mesh-Profil" an, obwohl
+      // die Config-Datei eines gesetzt hat.
+      var values = data.values || {};
+      ["MESH_VPN", "MESH_BIND", "MESH_ROLLBACK_SECONDS", "MESH_VPN_HOST"]
+        .forEach(function (k) {
+          var el = $("v_" + k);
+          if (el && values[k] !== undefined && values[k] !== null) {
+            el.value = String(values[k]);
+          }
+        });
+
+      if (data.errors && data.errors.length) {
+        showError("Hinweise beim Lesen der Konfiguration: " + data.errors.join(" · "));
+      }
+      setStatus("Bereit.");
+    }).catch(function (e) {
+      showError("Konfiguration konnte nicht geladen werden: " + e);
+    });
+  }
+
+  function collectValues() {
+    var values = {};
+    ["ADMIN_USER", "SSH_PORT", "SERVER_HOSTNAME", "TIMEZONE",
+     "MESH_VPN", "MESH_BIND", "MESH_ROLLBACK_SECONDS", "MESH_VPN_HOST"]
+      .forEach(function (k) {
+        var el = $("v_" + k);
+        if (el && el.value.trim() !== "") values[k] = el.value.trim();
+      });
+    return values;
+  }
+
+  function collectSecrets() {
+    var secrets = {};
+    var map = {
+      PASSPHRASE: "USERS_KEY_PASSPHRASE",
+      NETBIRD_SETUP_KEY: "NETBIRD_SETUP_KEY",
+      TAILSCALE_AUTH_KEY: "TAILSCALE_AUTH_KEY",
+      ZOT_API_KEY: "ZOT_API_KEY",
+      GIT_SSH_TOKEN_GITHUB: "GIT_SSH_TOKEN_GITHUB"
+    };
+    Object.keys(map).forEach(function (id) {
+      var el = $("s_" + id);
+      if (el && el.value !== "") secrets[map[id]] = el.value;
+    });
+    return secrets;
+  }
+
+  function collectSwitches() {
+    if (!state.config) return {};
+    var out = {};
+    Object.keys(state.config.switches || {}).forEach(function (k) {
+      // MESH_BIND hat ein eigenes Auswahlfeld - es darf nicht doppelt
+      // geschickt werden, sonst entscheidet die Reihenfolge der Argumente
+      // und nicht die Auswahl des Benutzers.
+      if (k === "MESH_BIND") return;
+      out[k] = !!state.config.switches[k];
+    });
+    return out;
+  }
+
+  function start() {
+    if (state.running) return;
+    $("log").textContent = "";
+    setStatus("Setup laeuft …", "run");
+    $("start").disabled = true;
+    $("stop").disabled = false;
+    state.running = true;
+
+    api("/api/start", {
+      method: "POST",
+      body: {
+        switches: collectSwitches(),
+        values: collectValues(),
+        secrets: collectSecrets(),
+        dry_run: $("dryrun").checked
+      }
+    }).then(function (res) {
+      if (res.error) {
+        setStatus(res.error, "err");
+        $("start").disabled = false;
+        $("stop").disabled = true;
+        state.running = false;
+        return;
+      }
+      stream();
+    }).catch(function (e) {
+      setStatus("Start fehlgeschlagen: " + e, "err");
+      $("start").disabled = false;
+      $("stop").disabled = true;
+      state.running = false;
+    });
+  }
+
+  function stream() {
+    var log = $("log");
+    var src = new EventSource("/api/stream?token=" + encodeURIComponent(TOKEN));
+    state.source = src;
+
+    src.onmessage = function (ev) {
+      log.textContent += ev.data + "\n";
+      log.scrollTop = log.scrollHeight;
+      markRunningModule(ev.data);
+    };
+
+    src.addEventListener("done", function (ev) {
+      var data = {};
+      try { data = JSON.parse(ev.data); } catch (e) { /* egal */ }
+      src.close();
+      state.source = null;
+      state.running = false;
+      $("start").disabled = false;
+      $("stop").disabled = true;
+      if (data.exit === 0) {
+        setStatus("Setup abgeschlossen.", "ok");
+      } else {
+        setStatus("Setup endete mit Exit-Code " + data.exit + ".", "err");
+      }
+    });
+
+    src.onerror = function () {
+      src.close();
+      state.source = null;
+      if (state.running) {
+        state.running = false;
+        $("start").disabled = false;
+        $("stop").disabled = true;
+        setStatus("Verbindung zum Server verloren.", "err");
+      }
+    };
+  }
+
+  // Markiert das Modul, das gerade laeuft, in der Modulliste.
+  function markRunningModule(line) {
+    var m = /Modul: .*\(([a-z0-9-]+)\)/.exec(line);
+    if (m) {
+      var el = document.querySelector('[data-stat="' + m[1] + '"]');
+      if (el) { el.textContent = "läuft"; el.style.color = "var(--warn)"; }
+    }
+    var done = /Modul '([a-z0-9-]+)' abgeschlossen/.exec(line);
+    if (done) {
+      var el2 = document.querySelector('[data-stat="' + done[1] + '"]');
+      if (el2) { el2.textContent = "OK"; el2.style.color = "var(--ok)"; }
+    }
+    var skip = /Modul '([a-z0-9-]+)' (nicht anwendbar|übersprungen)/.exec(line);
+    if (skip) {
+      var el3 = document.querySelector('[data-stat="' + skip[1] + '"]');
+      if (el3) { el3.textContent = "übersprungen"; el3.style.color = "var(--dim)"; }
+    }
+    var fail = /Modul '([a-z0-9-]+)' fehlgeschlagen/.exec(line);
+    if (fail) {
+      var el4 = document.querySelector('[data-stat="' + fail[1] + '"]');
+      if (el4) { el4.textContent = "Fehler"; el4.style.color = "var(--err)"; }
+    }
+  }
+
+  function stop() {
+    api("/api/stop", { method: "POST" }).then(function () {
+      setStatus("Abbruch angefordert …", "run");
+    });
+  }
+
+  $("start").addEventListener("click", start);
+  $("stop").addEventListener("click", stop);
+
+  loadConfig();
+})();
+</script>
+</body>
+</html>

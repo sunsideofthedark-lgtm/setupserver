@@ -76,6 +76,11 @@ module_switch_enabled() {
 # --- Discovery ---
 # Liest die Metadaten aller Module. Die Auswertung läuft in einem Subshell,
 # damit ein fehlerhaftes Modul den Loader nicht beeinflusst.
+#
+# Hinweis zum Schalterfeld: das Modul deklariert "MODULE_SWITCH" (im
+# Singular), kann darin aber mehrere Schalternamen nennen - z. B. mehrere
+# Werkzeugpakete in einem Modul. Das Feld wird hier deshalb als "switches"
+# (Plural) gefuehrt und mit Leerzeichen getrennt gelesen.
 discover_modules() {
     AVAILABLE_MODULES=()
     local file meta id name desc order
@@ -96,7 +101,6 @@ discover_modules() {
             warning "Modul konnte nicht gelesen werden: $(basename "$file")"
             continue
         }
-
         id=$(echo "$meta" | sed -n 1p)
         name=$(echo "$meta" | sed -n 2p)
         desc=$(echo "$meta" | sed -n 3p)
@@ -262,8 +266,8 @@ show_module_list() {
 
 # --- Hauptmenü ---
 # Aufbau wie im klassischen setupv3.sh, damit der Bedienweg vertraut bleibt.
-# Gibt die gewählte Aktion über stdout aus: 1, 2, 3 oder 4.
-# 4 = beenden.
+# Gibt die gewählte Aktion über stdout aus: 1, 2, 3, 4 oder 5.
+# 4 = beenden, 5 = Web-Oberfläche.
 show_main_menu() {
     local module_count=${#AVAILABLE_MODULES[@]}
 
@@ -278,6 +282,7 @@ show_main_menu() {
     echo -e "  ${C_GREEN}2.${C_RESET} Modulare Auswahl    einzelne Schritte selbst wählen"
     echo -e "  ${C_GREEN}3.${C_RESET} Nur prüfen          Zustand prüfen, nichts ändern (Audit)"
     echo -e "  ${C_GREEN}4.${C_RESET} Beenden"
+    echo -e "  ${C_GREEN}5.${C_RESET} Web-Oberfläche      Auswahl im Browser (nur lokal/private IP)"
     echo ""
 }
 
@@ -306,7 +311,9 @@ select_modules_interactive() {
     read -r answer || answer=""
 
     if [ -z "$answer" ] || [ "$answer" = "alle" ]; then
-        SELECTED_MODULES=($list)
+        # Geteilt lesen statt $list zu zerlegen: eine unquotierte
+        # Wortzerlegung wuerde Pfade mit Leerzeichen zerreissen.
+        read -r -a SELECTED_MODULES <<< "$list"
         # Sammelauswahl - hier entscheidet der INSTALL_*-Schalter.
         EXPLICIT_MODULES=()
         return 0
@@ -401,6 +408,9 @@ software_set_switches() {
 
     for sw in $switches; do
         printf -v "$sw" '%s' "$value"
+        # Der Name kommt aus einer Liste, nicht aus einer Literalangabe -
+        # die ShellCheck-Regel SC2163 kann das nicht pruefen.
+        # shellcheck disable=SC2163
         export "$sw"
     done
 }
@@ -616,7 +626,16 @@ run_module() {
     echo "  $desc"
     echo "------------------------------------------------------------"
 
-    load_module "$module_id" || return 2
+    load_module "$module_id" || {
+        # Ein nicht ladbares Modul darf nicht spurlos verschwinden: es
+        # braucht einen Eintrag in der Zusammenfassung und ein
+        # Fortschrittsereignis, sonst bleibt es in der Oberflaeche
+        # dauerhaft auf "wartet" stehen.
+        error "Modul '$module_id' konnte nicht geladen werden."
+        MODULE_RESULTS+=("${module_id}|fehler|0")
+        tui_progress_event "end" "$module_id" "fehler" "0"
+        return 2
+    }
     if ! validate_module_requirements "$module_id"; then
         skip "Modul '$module_id' übersprungen (fehlende Konfiguration)"
         MODULE_RESULTS+=("${module_id}|skip|0")
