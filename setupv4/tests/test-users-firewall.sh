@@ -306,4 +306,81 @@ else
         "enable: Zeile ${enable_line:-?} | reload: Zeile ${reload_line:-?}"
 fi
 
+# ==============================================================================
+# 4. sftp-sudoers: der Schalter entscheidet, ob die Root-Regel entsteht
+# ==============================================================================
+section "4. sftp-sudoers schreibt ohne gesetzten Schalter keine Root-Regel"
+
+# Regression: module_main pruefte den Schalter SFTP_SUDOERS nicht - bei
+# jedem Komplett-Setup wurde eine NOPASSWD-Root-Regel geschrieben, auch wenn
+# der Schalter auf false stand. Wer den SSH-Key des Benutzers haelt, kann
+# damit per SFTP alle Dateien des Servers als root lesen und loeschen.
+cat > "$SANDBOX_DIR/harness-sftp.sh" << 'HARNESS'
+#!/bin/bash
+SBX="$1"
+
+DRY_RUN=0
+NON_INTERACTIVE=1
+DEBUG=0
+OS_ID=ubuntu
+LOGFILE="$SBX/harness-sftp.log"
+: > "$LOGFILE"
+
+# Die Zielverzeichnisse in die Sandbox legen - es wird nie nach /etc
+# geschrieben.
+SFTP_SUDOERS_DIR="$SBX/sudoers.d"
+mkdir -p "$SFTP_SUDOERS_DIR"
+
+. "$SBX/lib/core.sh"
+. "$SBX/lib/os.sh"
+. "$SBX/lib/config.sh"
+. "$SBX/lib/modules.sh"
+
+# Ein Admin-Benutzer steht bereit - sonst wuerde das Modul ohnehin
+# ueberspringen und der Test waere aussagelos.
+ADMIN_USER="testadmin"
+export ADMIN_USER
+
+. "$SBX/modules/55-sftp-sudoers.sh"
+
+# Der sftp-server wird nicht gesucht: der Test prueft nur, ob die Regel
+# geschrieben wird.
+module_sftp_path() { printf '%s' "/usr/lib/openssh/sftp-server"; }
+
+module_main >/dev/null 2>&1
+echo "RC=$?"
+
+# Was liegt nach dem Lauf im Sudoers-Verzeichnis?
+count=$(find "$SFTP_SUDOERS_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+echo "FILES=$count"
+
+audit_out=$(module_audit 2>/dev/null)
+echo "AUDIT=$audit_out"
+HARNESS
+
+# --- Schalter aus: es darf keine Regel entstehen ---
+out_off=$(SFTP_SUDOERS=false bash "$SANDBOX_DIR/harness-sftp.sh" "$SANDBOX_DIR" 2>&1)
+
+assert_contains "$out_off" "RC=1" "Ohne gesetzten Schalter endet das Modul als 'nicht anwendbar'"
+assert_contains "$out_off" "FILES=0" "Ohne gesetzten Schalter wird KEINE Sudoers-Datei geschrieben"
+assert_contains "$out_off" "AUDIT=info" "Der Audit meldet ohne Schalter und ohne Datei 'info'"
+
+# --- Schalter an: die Regel entsteht ---
+out_on=$(SFTP_SUDOERS=true bash "$SANDBOX_DIR/harness-sftp.sh" "$SANDBOX_DIR" 2>&1)
+
+assert_contains "$out_on" "RC=0" "Mit gesetztem Schalter laeuft das Modul durch"
+assert_contains "$out_on" "FILES=1" "Mit gesetztem Schalter wird genau eine Sudoers-Datei geschrieben"
+
+# --- Der gefaehrliche Zustand: Schalter aus, Regel liegt aber schon da ---
+# Genau das ist auf einem Server passiert, auf dem das Modul vorher ohne
+# Schalterpruefung lief. Der Audit muss das als Abweichung melden.
+SFTP_DIR_ON="$SANDBOX_DIR/sudoers.d"
+if [ -d "$SFTP_DIR_ON" ] && [ -f "$SFTP_DIR_ON/92-sftp-nopasswd-testadmin" ]; then
+    out_stale=$(SFTP_SUDOERS=false bash "$SANDBOX_DIR/harness-sftp.sh" "$SANDBOX_DIR" 2>&1)
+    assert_contains "$out_stale" "AUDIT=abweichung" \
+        "Liegt eine Regel vor, obwohl der Schalter aus ist, meldet der Audit eine Abweichung"
+else
+    fail "Voraussetzung fehlt: die Sudoers-Datei aus dem vorherigen Lauf liegt nicht vor"
+fi
+
 test_summary

@@ -96,6 +96,19 @@ module_main() {
     local sftp_path
     local sudoers_file
 
+    # Der Schalter entscheidet, ob die Regel ueberhaupt geschrieben wird.
+    #
+    # WICHTIG: Ohne diese Pruefung wurde bei JEDEM Komplett-Setup eine
+    # NOPASSWD-Root-Regel geschrieben - auch wenn SFTP_SUDOERS auf false
+    # stand (dem dokumentierten Default). Wer den SSH-Key des Benutzers
+    # haelt, kann damit per SFTP alle Dateien des Servers als root lesen,
+    # schreiben und loeschen. Der Schalter war bis hierher nur im Audit
+    # wirksam, nicht in der Ausfuehrung.
+    if ! module_switch_enabled SFTP_SUDOERS; then
+        skip "SFTP_SUDOERS ist nicht gesetzt - keine NOPASSWD-Regel für den SFTP-Server."
+        return 1
+    fi
+
     user="$(sftp_admin_user)"
     if [ -z "$user" ]; then
         error "Kein Admin-Benutzer ermittelt - Sudoers-Regel wird übersprungen."
@@ -185,15 +198,15 @@ module_status() {
     fi
 }
 
-# Ziel: die NOPASSWD-Regel liegt unter /etc/sudoers.d. Ist SFTP_SUDOERS nicht
-# gesetzt, gibt es bewusst kein Ziel - dann ist "keine Regel" der Sollzustand.
+# Ziel: die NOPASSWD-Regel liegt unter /etc/sudoers.d - aber nur, wenn
+# SFTP_SUDOERS gesetzt ist. Ist der Schalter aus, ist "keine Regel" der
+# Sollzustand.
+#
+# Wichtig: Das Audit bewertet die Regel, die auf der Platte liegt, nicht die
+# Config. Eine vorhandene Regel bei ausgeschaltetem Schalter ist genau der
+# gefaehrliche Zustand: eine NOPASSWD-Root-Regel, die niemand angefordert hat.
 module_audit() {
-    local user file
-
-    if ! config_bool SFTP_SUDOERS; then
-        echo "info|SFTP-Sudoers-Regel für den Admin-Benutzer|SFTP_SUDOERS ist nicht gesetzt"
-        return 0
-    fi
+    local user file exists=0
 
     user="$(sftp_admin_user)"
     if [ -z "$user" ]; then
@@ -207,13 +220,23 @@ module_audit() {
     fi
 
     file="$(sftp_sudoers_file "$user")"
+    [ -f "$file" ] && exists=1
+
+    if ! config_bool SFTP_SUDOERS; then
+        if [ "$exists" = "1" ]; then
+            echo "abweichung|$file liegt vor, SFTP_SUDOERS ist aber nicht gesetzt|keine NOPASSWD-Regel"
+            return 0
+        fi
+        echo "info|keine NOPASSWD-Regel für $user|SFTP_SUDOERS ist nicht gesetzt"
+        return 0
+    fi
 
     if [ ! -d "$SFTP_SUDOERS_DIR" ]; then
         echo "abweichung|$SFTP_SUDOERS_DIR fehlt|NOPASSWD-Regel für $user"
         return 0
     fi
 
-    if [ -f "$file" ]; then
+    if [ "$exists" = "1" ]; then
         echo "ok|NOPASSWD-Regel für $user vorhanden"
     else
         echo "abweichung|$file fehlt|NOPASSWD-Regel für $user"
