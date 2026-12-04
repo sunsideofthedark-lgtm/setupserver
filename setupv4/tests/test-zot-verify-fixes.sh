@@ -460,8 +460,10 @@ zot_out="$(run_harness 'module_main' \
 zot_rc=$?
 
 assert_exit 0 "$zot_rc" "Ein erfolgreicher Test-Pull endet mit Exit 0"
-assert_contains "$zot_out" "Mirror funktioniert" \
+assert_contains "$zot_out" "Mirror liefert Images" \
     "Der erfolgreiche Test-Pull wird bestaetigt"
+assert_not_contains "$zot_out" "Test-Pull fehlgeschlagen" \
+    "Der erfolgreiche Lauf meldet keinen Fehlschlag"
 
 zot_files="$(find "$ZOT_CERTS_DIR" -name 'hosts.toml' -type f 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$zot_files" -ge 1 ]; then

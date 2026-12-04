@@ -44,6 +44,7 @@ MODULE_TAGS=("benutzer" "sicherheit")
 NEW_USER=""            # wird exportiert
 LOGIN_USER=""          # wird exportiert
 users_backup_created=0 # 1 = Backup-Benutzer wurde in diesem Lauf angelegt
+users_backup_unusable=0 # 1 = Backup-Benutzer existiert, ist aber nicht nutzbar
 users_passphrase=""    # nur während der Schlüsselerzeugung, danach unset
 
 # ADMIN_USER setzt dieses Modul zur Laufzeit und exportiert es. Bewusst KEINE
@@ -61,9 +62,190 @@ users_home_dir() {
     local home
     home=$(getent passwd "$1" 2>/dev/null | cut -d: -f6)
     if [ -z "$home" ]; then
-        home=$(eval echo "~$1")
+        # Kein eval: der Benutzername wäre sonst eine Befehlsinjektion.
+        # Der Fallback ist auf /home/<user> begrenzt.
+        if [[ "$1" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]]; then
+            home="/home/$1"
+        fi
     fi
     echo "$home"
+}
+
+# Ergänzt einen öffentlichen SSH-Schlüssel in der authorized_keys-Datei.
+#
+# Bestehende Einträge werden niemals blind überschrieben: die Datei wird
+# gelesen, der neue Schlüssel wird auf ein Duplikat geprüft und nur
+# ergänzt. Nachgefragt wird nur bei einer echten Kollision - also wenn
+# genau derselbe Schlüssel schon hinterlegt ist. Ein vorhandener Schlüssel
+# mit anderem Schlüsselmaterial bleibt immer stehen.
+#
+# Rückgabe: 0 = Schlüssel hinterlegt (oder war schon vorhanden)
+#            1 = Fehler
+users_authorized_keys_add() {
+    local user="$1"
+    local home="$2"
+    local pubkey="$3"
+    local auth_keys="$home/.ssh/authorized_keys"
+    local key_type key_blob dup_count tmp source_file
+
+    # Auf eine Zeile normalisieren
+    pubkey="$(printf '%s\n' "$pubkey" | head -n1 | tr -d '\r')"
+    if [ -z "$pubkey" ]; then
+        error "Leerer SSH-Schlüssel für '$user' - authorized_keys bleibt unverändert."
+        return 1
+    fi
+
+    key_type="$(printf '%s\n' "$pubkey" | awk '{print $1}')"
+    key_blob="$(printf '%s\n' "$pubkey" | awk '{print $2}')"
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${C_MAGENTA}[DRY-RUN] würde ${auth_keys} um den Schlüssel für '$user' ergänzen${C_RESET}" >&2
+        return 0
+    fi
+
+    # Kollision prüfen: nur Schlüsseltyp und Schlüsselmaterial zählen, der
+    # Kommentar darf abweichen.
+    dup_count=0
+    if [ -s "$auth_keys" ]; then
+        dup_count="$(KEY_TYPE="$key_type" KEY_BLOB="$key_blob" awk '
+            BEGIN { kt=ENVIRON["KEY_TYPE"]; kb=ENVIRON["KEY_BLOB"]; n=0 }
+            /^[[:space:]]*#/ { next }
+            {
+                split($0, f, /[[:space:]]+/)
+                if (f[1] == kt && f[2] == kb) n++
+            }
+            END { print n }
+        ' "$auth_keys" 2>/dev/null)"
+        case "$dup_count" in ''|*[!0-9]*) dup_count=0 ;; esac
+    fi
+
+    if [ "$dup_count" -gt 0 ]; then
+        warning "Für '$user' ist dieser SSH-Schlüssel bereits hinterlegt."
+        if ! ask_yes_no "Soll der bestehende Eintrag durch den neuen ersetzt werden?" "n"; then
+            debug "Bestehender Eintrag in $auth_keys bleibt unverändert."
+            return 0
+        fi
+    fi
+
+    tmp="$(mktemp)" || {
+        error "Temporäre Datei konnte nicht angelegt werden."
+        return 1
+    }
+
+    source_file="$auth_keys"
+    [ -f "$source_file" ] || source_file="/dev/null"
+
+    KEY_TYPE="$key_type" KEY_BLOB="$key_blob" NEW_KEY="$pubkey" awk '
+        BEGIN { kt=ENVIRON["KEY_TYPE"]; kb=ENVIRON["KEY_BLOB"]; nk=ENVIRON["NEW_KEY"]; found=0 }
+        {
+            line=$0
+            if (found == 0 && line !~ /^[[:space:]]*#/) {
+                split(line, f, /[[:space:]]+/)
+                if (f[1] == kt && f[2] == kb) { print nk; found=1; next }
+            }
+            print line
+        }
+        END { if (found == 0) print nk }
+    ' "$source_file" > "$tmp" 2>/dev/null
+
+    if [ ! -s "$tmp" ]; then
+        error "authorized_keys für '$user' konnte nicht zusammengestellt werden."
+        rm -f "$tmp"
+        return 1
+    fi
+
+    create_backup "$auth_keys"
+    if ! cat "$tmp" > "$auth_keys"; then
+        error "authorized_keys für '$user' konnte nicht geschrieben werden."
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+
+    chmod 600 "$auth_keys" 2>/dev/null || true
+    chown "$user:$user" "$auth_keys" 2>/dev/null || true
+    debug "SSH-Schlüssel in $auth_keys hinterlegt (vorhandene Einträge bleiben erhalten)."
+    return 0
+}
+
+# Setzt Eigentümer, Modus und ACL für ein gemeinsam genutztes Verzeichnis.
+#
+# Bewusst an genau EINER Stelle im Modul: /srv, /opt und das geteilte
+# Verzeichnis wurden vorher an zwei Stellen mit unterschiedlichen Gruppen
+# konfiguriert. Dadurch hing der Endzustand von der Ausführungsreihenfolge
+# ab.
+#
+# Rückgabe: 0 = Rechte gesetzt
+#            1 = Fehler
+users_set_group_dir() {
+    local dir="$1"
+    local group="$2"
+
+    # Der Gruppenname landet in einem Shell-Kommando (setfacl) - deshalb
+    # wird er hier streng geprüft.
+    if ! [[ "$group" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+        error "Ungültiger Gruppenname für '$dir': '$group'"
+        return 1
+    fi
+
+    if ! run_cmd mkdir -p "$dir"; then
+        error "Verzeichnis '$dir' konnte nicht angelegt werden."
+        return 1
+    fi
+    if ! run_cmd chown "root:$group" "$dir"; then
+        error "Gruppenzugehörigkeit von '$dir' konnte nicht gesetzt werden."
+        return 1
+    fi
+    if ! run_cmd chmod 2775 "$dir"; then
+        error "Rechte von '$dir' konnten nicht gesetzt werden."
+        return 1
+    fi
+    if command -v setfacl &>/dev/null; then
+        run_eval "setfacl -m g:$group:rwx,d:g:$group:rwx '$dir' 2>/dev/null || true"
+    fi
+    return 0
+}
+
+# Prüft den Pfad des geteilten Verzeichnisses.
+#
+# Ein ungeprüfter Pfad ist gefährlich: "chmod 2775 /" macht das
+# Wurzelverzeichnis gruppen-schreibbar und weltlesbar, "chown
+# root:opt-admins /etc" gibt der Admin-Gruppe /etc. Der Pfad wird deshalb
+# normalisiert und gegen eine Positivliste geprüft.
+#
+# Symlinks werden bewusst nicht aufgelöst: sonst würde ein symlinked /opt
+# (gibt es auf manchen Systemen) fälschlich abgelehnt.
+users_shared_dir_valid() {
+    local dir="$1"
+    local normalized
+
+    if [ -z "$dir" ]; then
+        error "Der Pfad des geteilten Verzeichnisses darf nicht leer sein."
+        return 1
+    fi
+
+    normalized="$(realpath -m -s -- "$dir" 2>/dev/null)" || normalized=""
+    if [ -z "$normalized" ]; then
+        error "Der Pfad '$dir' konnte nicht normalisiert werden."
+        return 1
+    fi
+
+    case "$normalized" in
+        /srv|/srv/*|/opt|/opt/*|/home|/home/*)
+            ;;
+        *)
+            error "Der Pfad '$dir' (normalisiert: '$normalized') ist für ein geteiltes Verzeichnis nicht zulässig."
+            warning "Erlaubt sind ausschließlich Pfade unter /srv, /opt und /home."
+            return 1
+            ;;
+    esac
+
+    if [ -L "$normalized" ]; then
+        error "'$normalized' ist ein symbolischer Link - geteilte Verzeichnisse dürfen kein Symlink sein."
+        return 1
+    fi
+
+    return 0
 }
 
 # Administrative Gruppe der Distribution
@@ -108,9 +290,23 @@ users_ensure_remotessh_group() {
 }
 
 # adduser gibt es nur auf Debian/Ubuntu und fragt dort interaktiv nach
-#vollständigem Namen und Passwort ab - genau dieses Verhalten wird beibehalten.
+# vollständigem Namen und Passwort ab - genau dieses Verhalten wird beibehalten.
+#
+# Im nicht-interaktiven Modus darf adduser NICHT interaktiv werden: ohne
+# TTY fragt es endlos nach dem Passwort oder bricht bei EOF ab - das Modul
+# meldet danach Erfolg, obwohl der Benutzer gar nicht existiert.
 users_add_user() {
     local user="$1"
+
+    if [ "$NON_INTERACTIVE" = "1" ]; then
+        debug "Nicht-interaktiver Modus - Benutzer '$user' ohne Passwortabfrage anlegen"
+        if command -v adduser >/dev/null 2>&1; then
+            run_cmd adduser --disabled-password --gecos "" "$user"
+        else
+            run_cmd useradd -m -s /bin/bash "$user"
+        fi
+        return $?
+    fi
 
     if command -v adduser >/dev/null 2>&1; then
         run_cmd adduser "$user"
@@ -131,10 +327,18 @@ users_delete_user() {
     run_cmd pkill -u "$user" 2>/dev/null || true
     run_cmd sleep 1
 
-    # Benutzer aus allen zusätzlichen Gruppen entfernen
+    # Benutzer aus ALLEN Gruppen entfernen. Vorher wurden nur vier fest
+    # verdrahtete Gruppen bereinigt - andere Mitgliedschaften (opt-admins,
+    # docker, lxd) blieben in /etc/group stehen und der neu angelegte
+    # Benutzer erbte deren Rechte.
     debug "Entferne Benutzer aus allen Gruppen"
     local group
-    for group in sudo wheel remotessh users; do
+    local user_groups=""
+    user_groups="$(id -nG "$user" 2>/dev/null | tr ' ' '\n')"
+    for group in $user_groups; do
+        [ -z "$group" ] && continue
+        # Die Primärgruppe kann nicht entfernt werden - gpasswd meldet
+        # einen Fehler, das ist harmlos.
         run_cmd gpasswd -d "$user" "$group" 2>/dev/null || true
     done
 
@@ -201,7 +405,10 @@ users_ask_new_username() {
                 users_delete_user "$NEW_USER" || return 1
             else
                 error "Benutzererstellung abgebrochen."
-                continue
+                # Abbruch statt 'continue': die Schleife würde den
+                # Benutzernamen erneut fragen und der Abbruch wäre damit
+                # praktisch unmöglich.
+                return 1
             fi
         fi
 
@@ -353,9 +560,112 @@ users_show_ssh_keys() {
     return 0
 }
 
+# Erzeugt das SSH-Schlüsselpaar, ohne die Passphrase als Argument zu
+# übergeben.
+#
+# Warum das wichtig ist: "ssh-keygen -N <passphrase>" legt die Passphrase
+# in der Prozessliste offen - jeder Prozess auf dem Server kann sie mit
+# "ps -eo args" auslesen. Stattdessen wird die Passphrase in eine Datei mit
+# restriktiven Rechten geschrieben und über SSH_ASKPASS an ssh-keygen
+# gereicht. In der Prozessliste steht danach nur noch der Pfad der Datei.
+#
+# Damit askpass auf jeder unterstützten OpenSSH-Version benutzt wird:
+#   - stdin kommt aus /dev/null (kein TTY) - ssh-keygen fragt dann den
+#     askpass-Helfer statt das Terminal
+#   - DISPLAY ist gesetzt - OpenSSH vor 8.4 benutzt askpass nur mit DISPLAY
+#   - SSH_ASKPASS_REQUIRE=force - ab OpenSSH 8.4 wird askpass auch dann
+#     benutzt, wenn ein Terminal vorhanden ist
+#
+# Rückgabe: 0 = Schlüssel erzeugt und nachweislich mit der Passphrase
+#            geschützt
+#            1 = Fehler
+users_generate_ssh_key() {
+    local user="$1"
+    local home="$2"
+    local key_type="$3"
+    local key_file="$4"
+    local comment="$5"
+    local passphrase="$6"
+    local key_path="$home/.ssh/$key_file"
+    local tmpdir passfile wrongfile askpass rc=0
+
+    if [ "$DRY_RUN" = "1" ]; then
+        info "[Trockenlauf] würde SSH-Schlüsselpaar für '$user' erzeugen (Typ $key_type)."
+        return 0
+    fi
+
+    if [ -z "$passphrase" ]; then
+        # Ohne Passphrase gibt es nichts zu verbergen - das Argument ist leer.
+        run_cmd ssh-keygen -t "$key_type" -f "$key_path" -N "" -C "$comment"
+        return $?
+    fi
+
+    tmpdir="$(mktemp -d)" || {
+        error "Temporäres Verzeichnis für die Schlüsselerzeugung konnte nicht angelegt werden."
+        return 1
+    }
+    chmod 700 "$tmpdir"
+
+    passfile="$tmpdir/passphrase"
+    wrongfile="$tmpdir/pruefpassphrase"
+    askpass="$tmpdir/askpass.sh"
+
+    # printf ist ein Shell-Builtin - die Passphrase erscheint deshalb in
+    # keiner Prozessliste.
+    printf '%s\n' "$passphrase" > "$passfile"
+    chmod 600 "$passfile"
+    printf '%s\n' "setupv4-pruefpassphrase" > "$wrongfile"
+    chmod 600 "$wrongfile"
+
+    cat > "$askpass" << 'ASKPASS_ENDE'
+#!/bin/sh
+# Gibt die Passphrase aus der Datei aus, die in SSHPASS_FILE steht.
+cat "$SSHPASS_FILE"
+ASKPASS_ENDE
+    chmod 700 "$askpass"
+
+    DISPLAY="${DISPLAY:-:0}" \
+    SSH_ASKPASS="$askpass" \
+    SSH_ASKPASS_REQUIRE=force \
+    SSHPASS_FILE="$passfile" \
+        ssh-keygen -t "$key_type" -f "$key_path" -C "$comment" < /dev/null
+    rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        error "SSH-Schlüssel-Generierung fehlgeschlagen"
+        rm -f "$passfile" "$wrongfile" "$askpass"
+        rmdir "$tmpdir" 2>/dev/null || true
+        return 1
+    fi
+
+    # Gegenprobe 1: Mit der richtigen Passphrase muss sich der Schlüssel
+    # öffnen lassen.
+    if ! DISPLAY="${DISPLAY:-:0}" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
+        SSHPASS_FILE="$passfile" ssh-keygen -y -f "$key_path" < /dev/null > /dev/null 2>&1; then
+        error "Der erzeugte Schlüssel lässt sich mit der Passphrase nicht öffnen."
+        rm -f "$passfile" "$wrongfile" "$askpass"
+        rmdir "$tmpdir" 2>/dev/null || true
+        return 1
+    fi
+
+    # Gegenprobe 2: Mit einer falschen Passphrase muss es scheitern - sonst
+    # wäre der Schlüssel ungeschützt und die Passphrase wirkungslos.
+    if DISPLAY="${DISPLAY:-:0}" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
+        SSHPASS_FILE="$wrongfile" ssh-keygen -y -f "$key_path" < /dev/null > /dev/null 2>&1; then
+        error "Der erzeugte Schlüssel ist NICHT mit der Passphrase geschützt."
+        rm -f "$passfile" "$wrongfile" "$askpass"
+        rmdir "$tmpdir" 2>/dev/null || true
+        return 1
+    fi
+
+    rm -f "$passfile" "$wrongfile" "$askpass"
+    rmdir "$tmpdir" 2>/dev/null || true
+    return 0
+}
+
 users_setup_ssh_key() {
     local user="$1"
-    local home key_type key_file
+    local home key_type key_file comment
 
     home="$(users_home_dir "$user")"
 
@@ -397,16 +707,26 @@ users_setup_ssh_key() {
     # sonst entstuende ungefragt ein ungeschuetzter Schluessel.
     users_ask_passphrase || return 1
 
-    if ! run_cmd sudo -u "$user" ssh-keygen -t "$key_type" -f "$home/.ssh/$key_file" -N "$users_passphrase" -C "$user@$(hostname)"; then
+    comment="$user@$(hostname)"
+
+    # Die Passphrase wird nicht als Argument übergeben - sie landet sonst
+    # in der Prozessliste. Details in users_generate_ssh_key.
+    if ! users_generate_ssh_key "$user" "$home" "$key_type" "$key_file" "$comment" "$users_passphrase"; then
         error "SSH-Schlüssel-Generierung fehlgeschlagen"
         unset users_passphrase
         return 1
     fi
     unset users_passphrase
 
-    # Öffentlichen Schlüssel zu authorized_keys hinzufügen
+    # Der Schlüssel wurde als root erzeugt - jetzt dem Benutzer übereignen.
+    run_cmd chown "$user:$user" "$home/.ssh/$key_file"
+    run_cmd chown "$user:$user" "$home/.ssh/$key_file.pub"
+
+    # Öffentlichen Schlüssel zu authorized_keys hinzufügen.
+    # Bestehende Schlüssel bleiben erhalten - die Datei wird ergänzt und
+    # nicht überschrieben.
     debug "Füge öffentlichen Schlüssel zu authorized_keys hinzu"
-    if ! run_cmd sudo -u "$user" cp "$home/.ssh/$key_file.pub" "$home/.ssh/authorized_keys"; then
+    if ! users_authorized_keys_add "$user" "$home" "$(cat "$home/.ssh/$key_file.pub" 2>/dev/null)"; then
         error "Authorized_keys-Konfiguration fehlgeschlagen"
         return 1
     fi
@@ -442,23 +762,25 @@ users_prepare_workdirs() {
 
 # Gruppenberechtigung für /srv und /opt - bewusst über die Gruppenzugehörigkeit
 # des Benutzers statt über sudoers-Regeln.
+#
+# Die Rechte werden über users_set_group_dir gesetzt - damit gibt es nur
+# noch EINE Stelle im Modul, die Verzeichnisrechte setzt. Vorher wurden
+# /srv und /opt hier und das geteilte Verzeichnis in users_setup_shared_dir
+# mit unterschiedlichen Gruppen konfiguriert - der Endzustand hing von der
+# Ausführungsreihenfolge ab.
 users_setup_srv_opt() {
     local user="$1"
 
     info "Konfiguriere direkte Gruppenberechtigungen für /srv..."
-    run_cmd mkdir -p /srv
-    run_cmd chown "root:$user" /srv
-    run_cmd chmod 2775 /srv
+    if ! users_set_group_dir /srv "$user"; then
+        error "Berechtigungen für '/srv' konnten nicht gesetzt werden."
+        return 2
+    fi
 
     info "Konfiguriere direkte Gruppenberechtigungen für /opt..."
-    run_cmd mkdir -p /opt
-    # Nur das Verzeichnis selbst anfassen: ein rekursives chmod macht den
-    # Bestand weltlesbar (eine .env mit 0600 wird zu 2775) und setuid-Bits
-    # gehen verloren.
-    run_cmd chown "root:$user" /opt
-    run_cmd chmod 2775 /opt
-    if command -v setfacl &>/dev/null; then
-        run_eval "setfacl -m g:$user:rwx,d:g:$user:rwx /opt 2>/dev/null || true"
+    if ! users_set_group_dir /opt "$user"; then
+        error "Berechtigungen für '/opt' konnten nicht gesetzt werden."
+        return 2
     fi
 
     # Alte/fehlerhafte sudoers-Dateien aufräumen, um Sudo-Parserfehler zu beheben
@@ -538,7 +860,7 @@ users_create_new() {
     users_prepare_workdirs "$user"
 
     # /srv- und /opt-Berechtigungen
-    users_setup_srv_opt "$user"
+    users_setup_srv_opt "$user" || return 2
 
     success "✅ Arbeitsverzeichnisse für '$user' wurden eingerichtet:"
     echo "     • ~/projects/ - Für Entwicklungsprojekte"
@@ -553,7 +875,10 @@ users_create_new() {
 # remotessh und die Verzeichnisberechtigungen werden gesetzt.
 users_use_existing() {
     local user="$1"
-    local admin_group
+    local admin_group home
+    local auth_keys
+
+    home="$(users_home_dir "$user")"
 
     users_ensure_remotessh_group || return 2
 
@@ -577,17 +902,29 @@ users_use_existing() {
 
     success "Benutzer '$user' wurde zu den Gruppen '$admin_group' und 'remotessh' hinzugefügt."
 
-    # Direktzugriff auf /srv und /opt für bestehenden Benutzer konfigurieren
+    # Direktzugriff auf /srv und /opt für bestehenden Benutzer konfigurieren.
+    # Dieselbe Funktion wie im Zweig "neu" - so gibt es nur eine Stelle,
+    # die Verzeichnisrechte setzt.
     info "Konfiguriere direkte Gruppenberechtigungen für /srv und /opt..."
-    run_cmd mkdir -p /srv /opt
-    run_cmd chown "root:$user" /srv
-    run_cmd chmod 2775 /srv
-    run_cmd chown "root:$user" /opt
-    run_cmd chmod 2775 /opt
-    if command -v setfacl &>/dev/null; then
-        run_eval "setfacl -m g:$user:rwx,d:g:$user:rwx /opt 2>/dev/null || true"
+    if ! users_set_group_dir /srv "$user"; then
+        error "Berechtigungen für '/srv' konnten nicht gesetzt werden."
+        return 2
+    fi
+    if ! users_set_group_dir /opt "$user"; then
+        error "Berechtigungen für '/opt' konnten nicht gesetzt werden."
+        return 2
     fi
     success "✅ Berechtigungen für '/srv' und '/opt' für Benutzer '$user' konfiguriert."
+
+    # K1: In diesem Zweig wird KEIN SSH-Schlüssel erzeugt. Fehlt dem
+    # Benutzer eine authorized_keys, kann er sich später nicht per
+    # Schlüssel anmelden - die SSH-Härtung wird dann bewusst nicht
+    # angewendet (Modul 60). Der Operator soll das aber wissen.
+    auth_keys="$home/.ssh/authorized_keys"
+    if [ ! -s "$auth_keys" ]; then
+        warning "Benutzer '$user' hat keine authorized_keys - ein SSH-Login per Schlüssel ist damit nicht möglich."
+        warning "Die SSH-Härtung (Modul ssh-hardening) wird deshalb nicht angewendet."
+    fi
     return 0
 }
 
@@ -633,7 +970,7 @@ users_ask_dbbackup_key() {
 }
 
 users_setup_backup_user() {
-    local db_user db_home db_key auth_keys keep_existing
+    local db_user db_home auth_keys
 
     db_user="$(config_get DB_BACKUP_USER dbbackup)"
     echo ""
@@ -667,7 +1004,7 @@ users_setup_backup_user() {
         # Benutzer ohne Passwort erstellen (gesperrter Account für Passwort-Login)
         if ! run_cmd useradd -m -s /bin/bash -p '*' "$db_user"; then
             error "Erstellung des Benutzers '$db_user' fehlgeschlagen"
-            return 1
+            return 2
         fi
         success "Benutzer '$db_user' wurde erfolgreich erstellt."
     fi
@@ -675,50 +1012,48 @@ users_setup_backup_user() {
     # Zur remotessh-Gruppe hinzufügen
     if ! run_cmd usermod -aG remotessh "$db_user"; then
         error "Hinzufügen von '$db_user' zur remotessh-Gruppe fehlgeschlagen"
-        return 1
+        return 2
     fi
     success "Benutzer '$db_user' zur 'remotessh'-Gruppe hinzugefügt."
 
     # SSH-Verzeichnis konfigurieren
     db_home="$(users_home_dir "$db_user")"
+    if [ -z "$db_home" ]; then
+        # Der Benutzer existiert, ist aber nicht nutzbar. Das wird als
+        # Teilerfolg gemeldet: der Admin-Benutzer ist fertig eingerichtet,
+        # der Backup-Benutzer kann aber nicht verwendet werden.
+        error "Backup-Benutzer '$db_user' existiert, ist aber nicht nutzbar - sein Home-Verzeichnis wurde nicht gefunden."
+        users_backup_created=0
+        users_backup_unusable=1
+        return 0
+    fi
+
     run_cmd mkdir -p "$db_home/.ssh"
     run_cmd chmod 700 "$db_home/.ssh"
     run_cmd chown "$db_user:$db_user" "$db_home/.ssh"
 
     # SSH Public Key abfragen
     if ! users_ask_dbbackup_key "$db_user"; then
-        warning "Backup-Benutzer '$db_user' bleibt ohne SSH-Schlüssel - Anmeldung ist so nicht möglich."
+        # Der Benutzer existiert, ist aber nicht nutzbar: das Passwort ist
+        # gesperrt und ohne Schlüssel gibt es keinen Login. Vorher endete
+        # der Pfad mit return 0, ohne dass der Operator den Zustand
+        # erkennen konnte.
+        error "Backup-Benutzer '$db_user' existiert, ist aber nicht nutzbar - es wurde kein SSH-Schlüssel hinterlegt."
+        warning "Das Passwort des Backup-Benutzers ist gesperrt: ohne SSH-Schlüssel kann er sich nicht anmelden."
+        users_backup_created=0
+        users_backup_unusable=1
         return 0
     fi
     auth_keys="$db_home/.ssh/authorized_keys"
 
-    if [ "$DRY_RUN" = "1" ]; then
-        echo -e "${C_MAGENTA}[DRY-RUN] würde schreiben: ${auth_keys}${C_RESET}" >&2
-        echo "     Inhalt: <öffentlicher Schlüssel von '$db_user'>" >&2
-    else
-        create_backup "$auth_keys"
-
-        # Ein bereits hinterlegter Schlüssel darf nicht ungefragt verloren
-        # gehen: authorized_keys ist ein Mehrfachformat. Der Operator
-        # entscheidet, ob der alte Eintrag erhalten bleibt.
-        keep_existing=0
-        if [ -s "$auth_keys" ]; then
-            warning "Für '$db_user' ist bereits ein SSH-Schlüssel hinterlegt."
-            if ask_yes_no "Soll der bestehende Schlüssel behalten und der neue Schlüssel angehängt werden?" "y"; then
-                keep_existing=1
-            else
-                warning "Der bestehende Schlüssel wird durch den neuen ersetzt."
-            fi
-        fi
-
-        if [ "$keep_existing" = "1" ]; then
-            printf '%s\n' "$users_db_key" >> "$auth_keys"
-        else
-            printf '%s\n' "$users_db_key" > "$auth_keys"
-        fi
-        run_cmd chmod 600 "$auth_keys"
-        run_cmd chown "$db_user:$db_user" "$auth_keys"
+    # Gleiche Funktion wie im Zweig "neu": der Schlüssel wird ERGÄNZT,
+    # bestehende Einträge bleiben erhalten. Nur bei einem echten Duplikat
+    # wird nachgefragt.
+    if ! users_authorized_keys_add "$db_user" "$db_home" "$users_db_key"; then
+        error "SSH Public Key für '$db_user' konnte nicht hinterlegt werden."
+        return 2
     fi
+
     success "SSH Public Key für '$db_user' wurde erfolgreich hinterlegt."
 
     users_backup_created=1
@@ -753,11 +1088,12 @@ users_setup_shared_dir() {
     if [ "$NON_INTERACTIVE" != "1" ]; then
         while true; do
             ask_value "Bitte geben Sie den Pfad des geteilten Verzeichnisses an" "$shared_dir" shared_dir || return 1
-            # Pfad muss absolut sein
-            if [[ "$shared_dir" =~ ^/ ]]; then
+            # Der Pfad wird normalisiert und gegen eine Positivliste
+            # geprüft - sonst wären "/" oder "/etc" möglich.
+            if users_shared_dir_valid "$shared_dir"; then
                 break
             fi
-            warning "Der Pfad muss absolut sein (mit / beginnen)."
+            warning "Bitte einen Pfad unter /srv, /opt oder /home angeben."
         done
 
         while true; do
@@ -767,13 +1103,25 @@ users_setup_shared_dir() {
             fi
             warning "Ungültiger Gruppenname. Nur Buchstaben, Zahlen, Bindestriche und Unterstriche erlaubt."
         done
+    else
+        # Dieselbe Prüfung muss auch im nicht-interaktiven Zweig laufen -
+        # sonst käme ein ungeprüfter Pfad aus der Config direkt in die
+        # Rechteverwaltung.
+        if ! users_shared_dir_valid "$shared_dir"; then
+            error "Der Pfad des geteilten Verzeichnisses aus der Config ist nicht zulässig."
+            return 2
+        fi
+        if ! [[ "$shared_group" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            error "Ungültiger Gruppenname aus der Config: '$shared_group'"
+            return 2
+        fi
     fi
 
     # Gruppe erstellen
     if ! getent group "$shared_group" >/dev/null; then
         if ! run_cmd groupadd "$shared_group"; then
             error "Erstellung der Gruppe '$shared_group' fehlgeschlagen"
-            return 1
+            return 2
         fi
         success "Gruppe '$shared_group' wurde erfolgreich erstellt."
     else
@@ -833,23 +1181,17 @@ users_setup_shared_dir() {
     done
 
     # Verzeichnis erstellen falls nicht vorhanden
-    run_cmd mkdir -p "$shared_dir"
-
-    # 1. Eigentümer auf root und Gruppe auf $shared_group setzen
+    # Rechte des geteilten Verzeichnisses setzen - dieselbe Funktion wie
+    # für /srv und /opt (M9): damit gibt es nur eine Stelle im Modul, die
+    # Verzeichnisrechte setzt, und der Endzustand ist nicht mehr von der
+    # Ausführungsreihenfolge abhängig.
+    #
+    # Liegt das geteilte Verzeichnis auf /srv oder /opt, gilt dort ab jetzt
+    # die Shared-Gruppe - sie enthält den Admin-Benutzer.
     info "Setze Eigentümer von $shared_dir auf root:$shared_group..."
-    # Nur das Verzeichnis selbst: ein rekursives chmod 2775 macht den
-    # Bestand weltlesbar und setuid-Bits gehen verloren.
-    run_cmd chown "root:$shared_group" "$shared_dir"
-
-    # 2. Schreib- und Leserechte für den Eigentümer (root) und die Gruppe geben,
-    #    SGID-Bit setzen (chmod 2775 oder g+s)
-    info "Konfiguriere Berechtigungen (Mode 2775 / SGID) für $shared_dir..."
-    run_cmd chmod 2775 "$shared_dir"
-
-    # Falls setfacl vorhanden, Standard-ACLs setzen
-    if command -v setfacl &>/dev/null; then
-        debug "Konfiguriere ACLs für $shared_dir"
-        run_eval "setfacl -m g:$shared_group:rwx,d:g:$shared_group:rwx '$shared_dir' 2>/dev/null || true"
+    if ! users_set_group_dir "$shared_dir" "$shared_group"; then
+        error "Berechtigungen für '$shared_dir' konnten nicht gesetzt werden."
+        return 2
     fi
 
     success "✅ Geteiltes Verzeichnis '$shared_dir' wurde für die Gruppe '$shared_group' konfiguriert."
@@ -927,6 +1269,14 @@ module_main() {
 
     echo ""
     success "✅ Benutzerverwaltung abgeschlossen für '$NEW_USER'."
+
+    # Der Backup-Benutzer existiert, ist aber nicht nutzbar - das muss der
+    # Operator wissen, sonst rechnet er mit einer funktionierenden
+    # Backup-Anmeldung.
+    if [ "$users_backup_unusable" = "1" ]; then
+        warning "⚠️  Der Backup-Benutzer existiert, ist aber NICHT nutzbar (kein SSH-Schlüssel)."
+        warning "    Bitte einen öffentlichen SSH-Schlüssel hinterlegen und das Setup wiederholen."
+    fi
     return 0
 }
 

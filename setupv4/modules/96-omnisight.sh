@@ -11,6 +11,11 @@
 #                            (Default https://omnisight.sunriseing.dev)
 #   OMNISIGHT_INSTALL_URL  - URL des Installationsskripts. Leer = aus
 #                            OMNISIGHT_URL abgeleitet (<url>/agent/install.sh)
+#   OMNISIGHT_INSTALL_SHA256 - SHA256-Pruefsumme des Installationsskripts.
+#                            Ist sie gesetzt, wird das Skript vor der
+#                            Ausfuehrung geprueft.
+#   OMNISIGHT_ALLOW_UNVERIFIED - true = Ausfuehrung ohne Pruefsumme erlauben
+#                            (Vorgabe: false)
 #   OMNISIGHT_TOKEN        - Agent-Token (Secret, Default leer)
 #   OMNISIGHT_ROLE         - Rolle des Agenten (Default linux)
 #
@@ -71,11 +76,16 @@ omnisight_normalize_url() {
 #
 # Ist OMNISIGHT_INSTALL_URL gesetzt, wird sie verwendet - sonst wird sie aus
 # der Instanz-URL abgeleitet (<url>/agent/install.sh).
+#
+# Wichtig: Auch die Installations-URL wird auf https gehoben. Das Skript
+# laeuft mit Root-Rechten - ein per MITM veraenderter Download waere ein
+# Vollzugriff auf den Server. Genau wie beim Token darf der Weg nicht
+# unverschluesselt sein.
 omnisight_install_url() {
     local base_url="$1" explicit_url="${2:-}"
 
     if [ -n "$explicit_url" ]; then
-        printf '%s' "${explicit_url%/}"
+        omnisight_normalize_url "$explicit_url"
         return 0
     fi
 
@@ -118,16 +128,76 @@ omnisight_installed() {
     [ -f "/etc/systemd/system/$OMNISIGHT_UNIT" ] || [ -f "/lib/systemd/system/$OMNISIGHT_UNIT" ]
 }
 
+# Lädt das Installationsskript und prüft die Prüfsumme.
+#
+# SICHERHEIT: Das Skript läuft mit Root-Rechten. Ein HTTP-Status wie "200"
+# sagt nichts ueber den Inhalt aus - ein Angreifer, der die Antwort
+# manipuliert, koennte beliebigen Code einschleusen. Deshalb wird die
+# SHA256-Pruefsumme geprueft, bevor das Skript ausgefuehrt wird.
+#
+# $1 = Installations-URL, $2 = erwartete SHA256 (leer = keine Pruefsumme)
+#
+# Rueckgabe: 0 = das Skript liegt bereit (Dateiname auf stdout), 1 = Fehler
+omnisight_fetch_installer() {
+    local url="$1" expected="${2:-}"
+    local tmp actual
+
+    tmp="$(mktemp 2>/dev/null)" || tmp=""
+    if [ -z "$tmp" ]; then
+        error "Temporärdatei für das Installationsskript konnte nicht angelegt werden."
+        return 1
+    fi
+
+    if ! curl -fsSL "$url" -o "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        error "Das Installationsskript konnte nicht geladen werden: ${url}"
+        return 1
+    fi
+
+    # Ohne erwartete Pruefsumme wird nichts geprueft - das Modul hat den
+    # Benutzer vorher gefragt.
+    if [ -z "$expected" ]; then
+        printf '%s' "$tmp"
+        return 0
+    fi
+
+    actual="$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')"
+    if [ -z "$actual" ]; then
+        rm -f "$tmp"
+        error "Die Prüfsumme des Installationsskripts konnte nicht berechnet werden (sha256sum fehlt?)."
+        return 1
+    fi
+
+    if [ "${actual,,}" != "${expected,,}" ]; then
+        rm -f "$tmp"
+        error "Die Prüfsumme des Installationsskripts stimmt nicht überein."
+        echo "     erwartet: ${expected}"
+        echo "     erhalten: ${actual}"
+        return 1
+    fi
+
+    success "Prüfsumme des Installationsskripts bestätigt: ${actual}"
+    printf '%s' "$tmp"
+    return 0
+}
+
 # Führt das Installationsskript der Omnisight-Instanz aus. Das Token wird als
 # Umgebungsvariable gesetzt und nicht als Teil eines Strings - so erscheint es
 # weder im Log noch in der Kommandozeile.
+#
+# $5 = Pfad des heruntergeladenen Skripts (leer = direkt aus der URL)
 omnisight_run_installer() {
-    local install_url="$1" url="$2" token="$3" role="$4"
+    local install_url="$1" url="$2" token="$3" role="$4" script_file="${5:-}"
 
     if [ "$DRY_RUN" = "1" ]; then
         echo -e "${C_MAGENTA}[DRY-RUN] curl -fsSL ${install_url} | OMNISIGHT_URL=${url} OMNISIGHT_TOKEN=$(mask_secret "$token") OMNISIGHT_AGENT_ROLE=${role} bash${C_RESET}" >&2
         log_action "DRY-RUN" "curl -fsSL ${install_url} | bash (Rolle: ${role})"
         return 0
+    fi
+
+    if [ -n "$script_file" ] && [ -f "$script_file" ]; then
+        OMNISIGHT_URL="$url" OMNISIGHT_TOKEN="$token" OMNISIGHT_AGENT_ROLE="$role" bash "$script_file"
+        return $?
     fi
 
     curl -fsSL "$install_url" \
@@ -136,6 +206,7 @@ omnisight_run_installer() {
 
 module_main() {
     local url token role install_url status
+    local expected_sha="" script_file=""
 
     echo ""
     echo -e "${C_CYAN}===========================================${C_RESET}"
@@ -179,6 +250,30 @@ module_main() {
     fi
     success "Installations-URL erreichbar (HTTP $status)."
 
+    # --- Prüfsumme des Installationsskripts ---
+    # Das Skript läuft mit Root-Rechten. Ein HTTP-Status wie "200" sagt
+    # nichts über den Inhalt aus - ohne Prüfsumme könnte ein Angreifer
+    # beliebigen Code einschleusen. Ist keine Prüfsumme hinterlegt, sagt
+    # das Modul das deutlich und verlangt eine ausdrückliche Freigabe.
+    expected_sha="${OMNISIGHT_INSTALL_SHA256:-}"
+    if [ -z "$expected_sha" ]; then
+        warning "Für das Installationsskript ist keine Prüfsumme hinterlegt (OMNISIGHT_INSTALL_SHA256)."
+        warning "Das Skript wird damit ungeprüft mit Root-Rechten ausgeführt - ein MITM könnte es verändern."
+
+        if [ "${OMNISIGHT_ALLOW_UNVERIFIED:-false}" != "true" ]; then
+            if [ "$NON_INTERACTIVE" = "1" ]; then
+                skip "Ohne Prüfsumme wird nicht installiert - bitte OMNISIGHT_INSTALL_SHA256 setzen."
+                return 1
+            fi
+            if ! ask_yes_no "Das Installationsskript ohne Prüfsumme ausführen?" "n"; then
+                skip "Ohne Prüfsumme wird nicht installiert."
+                return 1
+            fi
+        else
+            info "OMNISIGHT_ALLOW_UNVERIFIED=true - die Ausführung ohne Prüfsumme wurde freigegeben."
+        fi
+    fi
+
     # --- Token (Pflichtfeld) ---
     token="${OMNISIGHT_TOKEN:-}"
     if [ -z "$token" ]; then
@@ -210,11 +305,22 @@ module_main() {
     # Der Token wird hier bewusst nicht mitprotokolliert - nur URL und Rolle.
     log_action "OMNISIGHT" "Installing Omnisight Agent with URL: $url, Role: $role"
 
-    if omnisight_run_installer "$install_url" "$url" "$token" "$role"; then
+    # Das Skript wird vorher geladen und (falls eine Pruefsumme gesetzt ist)
+    # geprueft - ausgefuehrt wird erst danach.
+    if ! script_file="$(omnisight_fetch_installer "$install_url" "$expected_sha")"; then
+        unset token
+        error "Das Installationsskript konnte nicht geprüft werden."
+        log_action "OMNISIGHT" "Installer download or checksum verification failed"
+        return 2
+    fi
+
+    if omnisight_run_installer "$install_url" "$url" "$token" "$role" "$script_file"; then
+        rm -f "$script_file"
         unset token
         success "✅ Omnisight Agent erfolgreich installiert und gestartet!"
         log_action "OMNISIGHT" "Omnisight Agent installed successfully"
     else
+        rm -f "$script_file"
         unset token
         error "Omnisight Agent Installation fehlgeschlagen."
         log_action "OMNISIGHT" "Omnisight Agent installation failed"

@@ -4,8 +4,10 @@
 # ==============================================================================
 # Konservative System-Tuning-Einstellungen fuer Docker-Hosts:
 #
-#   A) sysctl - nur Werte, die nirgends sonst gesetzt sind
-#   B) Swap   - nur wenn ueberhaupt kein Swap aktiv ist
+#   A) sysctl - eigene Datei mit 99-Praefix; die Zielwerte werden gesetzt
+#               und gegen den effektiven Wert geprueft
+#   B) Swap   - nur wenn ueberhaupt kein Swap aktiv ist; eine vorhandene
+#               Swapdatei wird auf die Zielgroesse gebracht
 #   C) journald - Groessenbegrenzung der Systemlogs
 #
 # Jeder Teil hat einen eigenen Schalter und ist einzeln idempotent: ein zweiter
@@ -49,22 +51,77 @@ TUNING_SYSCTL_DEFAULTS=(
 # ==============================================================================
 
 # Ist der Schluessel in einer bestehenden sysctl-Datei gesetzt?
-# Unsere eigene Datei wird absichtlich uebergangen: sie wird bei jedem Lauf
-# komplett neu geschrieben und wuerde sich sonst selbst "setzen".
+#
+# Wird NICHT mehr zum Ueberspringen von Werten benutzt: die alte Logik
+# uebersprang jeden Wert, der irgendwo anders gesetzt war - unabhaengig
+# vom Wert. "vm.swappiness = 60" (der Systemd-Standard) haette bedeutet,
+# dass das Modul seinen Zielwert nie setzt. Unsere eigene Datei hat das
+# 99-Praefix und gewinnt damit gegen alle anderen sysctl.d-Dateien.
+#
+# Die Funktion bleibt erhalten, um OTHER-Konflikte zu finden (siehe
+# tuning_sysctl_conflict_in_sysctl_conf).
 tuning_sysctl_set_elsewhere() {
     local key="$1" file
     for file in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
         [ -f "$file" ] || continue
         [ "$file" = "$TUNING_SYSCTL_FILE" ] && continue
         if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$file" 2>/dev/null; then
+            echo "$file"
             return 0
         fi
     done
     return 1
 }
 
+# Steht der Zielwert in /etc/sysctl.conf?
+#
+# Diese Datei wird als LETZTE ausgewertet - ein Wert dort schlaegt unsere
+# eigene Datei bei jedem Boot. Deshalb wird die Datei bereinigt: die
+# widersprechende Zeile wird auskommentiert (mit Backup) und danach wird
+# der Wert noch einmal gesetzt.
+tuning_sysctl_conflict_in_sysctl_conf() {
+    local key="$1" value="$2"
+
+    [ -f /etc/sysctl.conf ] || return 1
+    grep -qE "^[[:space:]]*${key}[[:space:]]*=" /etc/sysctl.conf 2>/dev/null
+}
+
+# Kommentiert die widersprechende Zuweisung in /etc/sysctl.conf aus.
+tuning_sysctl_comment_conflict() {
+    local key="$1"
+    local conf="/etc/sysctl.conf"
+    local tmp
+
+    [ -f "$conf" ] || return 1
+
+    tmp="$(mktemp)" || return 1
+    KEY="$key" awk '
+        BEGIN { k=ENVIRON["KEY"] }
+        {
+            line=$0
+            if (line ~ "^[[:space:]]*" k "[[:space:]]*=") {
+                print "# [setupv4] " line
+                next
+            }
+            print line
+        }
+    ' "$conf" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+
+    create_backup "$conf"
+    if ! cat "$tmp" > "$conf"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
 # Erzeugt die Liste der Zeilen, die in unsere Datei gehoeren - ohne Kommentar,
 # damit sie sowohl gezaehlt als auch geschrieben werden kann.
+#
+# Es sind IMMER alle Zielwerte: die eigene Datei hat das 99-Praefix und
+# gewinnt damit gegen die anderen sysctl.d-Dateien. Der Ist-Zustand wird
+# anschliessend gegen das Ziel geprueft (M10).
 tuning_sysctl_plan() {
     local line key value
 
@@ -73,27 +130,34 @@ tuning_sysctl_plan() {
         key="${key// /}"
         value="${line#*=}"
         value="${value// /}"
-        tuning_sysctl_set_elsewhere "$key" && continue
         echo "${key} = ${value}"
     done
 
     # IP-Forwarding nur, wenn Docker vorhanden ist - ohne Docker ist es eine
     # Firewall-Aenderung, die niemand bestellt hat.
     if command -v docker >/dev/null 2>&1; then
-        tuning_sysctl_set_elsewhere "net.ipv4.ip_forward" \
-            || echo "net.ipv4.ip_forward = 1"
+        echo "net.ipv4.ip_forward = 1"
     fi
 
     return 0
 }
 
+# Aktueller effektiver Wert eines sysctl-Schluessels
+tuning_sysctl_effective() {
+    local key="$1" value
+
+    value="$(sysctl -n "$key" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$value" ] || return 1
+    echo "$value"
+}
+
 tuning_apply_sysctl() {
-    local plan count=0 line
+    local plan count=0 line key value effective
 
     plan="$(tuning_sysctl_plan)"
 
     if [ -z "$plan" ]; then
-        info "Alle Zielwerte sind bereits in anderen sysctl-Dateien gesetzt."
+        info "Keine Zielwerte ermittelt."
         return 0
     fi
 
@@ -106,7 +170,6 @@ tuning_apply_sysctl() {
         while IFS= read -r line; do
             [ -n "$line" ] && info "    $line"
         done <<< "$plan"
-        run_cmd sysctl --system
         return 0
     fi
 
@@ -115,7 +178,8 @@ tuning_apply_sysctl() {
 
     {
         echo "# Von setupv4 (Modul tuning) erzeugt - conservative Docker-Werte."
-        echo "# Werte, die anderswo gesetzt sind, werden hier bewusst nicht wiederholt."
+        echo "# Diese Datei hat das 99-Praefix und gewinnt damit gegen alle"
+        echo "# anderen sysctl.d-Dateien."
         echo "$plan"
     } > "$TUNING_SYSCTL_FILE" || {
         error "sysctl-Datei konnte nicht geschrieben werden: $TUNING_SYSCTL_FILE"
@@ -128,9 +192,70 @@ tuning_apply_sysctl() {
     if ! run_cmd sysctl --system; then
         warning "sysctl --system meldet einen Fehler - Werte gelten erst nach dem naechsten Boot."
     else
-        success "$count sysctl-Werte gesetzt und aktiviert."
+        success "$count sysctl-Werte geschrieben und aktiviert."
     fi
 
+    # Ist-Zustand gegen das Ziel pruefen. /etc/sysctl.conf wird als LETZTE
+    # Datei ausgewertet - ein dort gesetzter Wert schlaegt unsere Datei.
+    # Deshalb wird die widersprechende Zeile auskommentiert und der Wert
+    # noch einmal gesetzt.
+    local conflicts=""
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        key="${line%%=*}"
+        key="${key// /}"
+        value="${line#*=}"
+        value="${value// /}"
+
+        effective="$(tuning_sysctl_effective "$key" 2>/dev/null)"
+        if [ "$effective" = "$value" ]; then
+            continue
+        fi
+
+        if tuning_sysctl_conflict_in_sysctl_conf "$key" "$value"; then
+            conflicts="$conflicts $key"
+            if tuning_sysctl_comment_conflict "$key"; then
+                warning "Der Wert für '$key' wurde in /etc/sysctl.conf auskommentiert (gesichert)."
+            else
+                error "Der Wert für '$key' in /etc/sysctl.conf konnte nicht bereinigt werden."
+            fi
+        fi
+    done <<< "$plan"
+
+    if [ -n "$conflicts" ]; then
+        run_cmd sysctl --system
+    fi
+
+    # Erneut pruefen - jetzt muss der effektive Wert dem Ziel entsprechen.
+    local failed=""
+    local conflict_file
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        key="${line%%=*}"
+        key="${key// /}"
+        value="${line#*=}"
+        value="${value// /}"
+
+        effective="$(tuning_sysctl_effective "$key" 2>/dev/null)"
+        if [ "$effective" != "$value" ]; then
+            failed="$failed $key"
+            conflict_file="$(tuning_sysctl_set_elsewhere "$key" 2>/dev/null)"
+            if [ -n "$conflict_file" ]; then
+                warning "Der Wert für '$key' wird evtl. von $conflict_file ueberschrieben."
+            fi
+            # Der Wert wird direkt gesetzt - sonst bliebe die Abweichung
+            # bis zum naechsten Boot bestehen.
+            run_cmd sysctl -w "${key}=${value}" >/dev/null 2>&1
+        fi
+    done <<< "$plan"
+
+    if [ -n "$failed" ]; then
+        error "Folgende sysctl-Werte weichen vom Ziel ab:$failed"
+        warning "Die Werte wurden zusätzlich direkt gesetzt - die Abweichung ist bis zum naechsten Boot zu pruefen."
+        return 1
+    fi
+
+    success "$count sysctl-Werte entsprechen dem Zielzustand."
     return 0
 }
 
@@ -205,8 +330,16 @@ tuning_swap_size_mb() {
     echo "$wanted"
 }
 
+# Aktuelle Groesse einer Datei in MB (aufgerundet)
+tuning_file_size_mb() {
+    local file="$1" bytes
+    bytes="$(stat -c %s "$file" 2>/dev/null)"
+    case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+    echo $(( (bytes + 1048575) / 1048576 ))
+}
+
 tuning_apply_swap() {
-    local size_mb size_arg created=0
+    local size_mb size_arg created=0 current_mb
 
     if swapon --show 2>/dev/null | grep -q .; then
         info "Swap bereits vorhanden - keine Aktion."
@@ -222,7 +355,29 @@ tuning_apply_swap() {
     info "Kein Swap aktiv - lege ${TUNING_SWAP_FILE} mit ${size_arg} an."
 
     if [ -f "$TUNING_SWAP_FILE" ]; then
-        info "Swapdatei existiert bereits - wird nur neu formatiert."
+        # Die Datei existiert schon. Sie wird NICHT nur formatiert - ihre
+        # Groesse wird auf den Zielwert gebracht. Vorher blieb eine
+        # 512-MiB-Datei bei 512 MiB, obwohl 2G angefordert waren.
+        current_mb="$(tuning_file_size_mb "$TUNING_SWAP_FILE")"
+        if [ "$current_mb" -eq "$size_mb" ]; then
+            info "Swapdatei existiert bereits mit ${current_mb}MB - Groesse passt."
+        else
+            info "Swapdatei existiert bereits mit ${current_mb}MB - bringe sie auf ${size_arg}."
+            if command -v fallocate >/dev/null 2>&1; then
+                if ! run_cmd fallocate -l "$size_arg" "$TUNING_SWAP_FILE"; then
+                    warning "fallocate konnte die Datei nicht vergroessern - weiche auf dd aus."
+                    run_cmd rm -f "$TUNING_SWAP_FILE"
+                fi
+            fi
+            if [ ! -f "$TUNING_SWAP_FILE" ]; then
+                run_cmd dd if=/dev/zero of="$TUNING_SWAP_FILE" bs=1M count="$size_mb"
+            fi
+            current_mb="$(tuning_file_size_mb "$TUNING_SWAP_FILE")"
+            if [ "$current_mb" -ne "$size_mb" ]; then
+                error "Swapdatei hat ${current_mb}MB statt ${size_mb}MB."
+                return 1
+            fi
+        fi
     elif command -v fallocate >/dev/null 2>&1; then
         if run_cmd fallocate -l "$size_arg" "$TUNING_SWAP_FILE"; then
             created=1
@@ -280,7 +435,10 @@ tuning_apply_swap() {
         return 1
     fi
 
-    success "Swap eingerichtet: ${TUNING_SWAP_FILE} (${size_arg})"
+    # Die Erfolgsmeldung nennt die tatsaechliche Groesse - nicht die
+    # angeforderte.
+    current_mb="$(tuning_file_size_mb "$TUNING_SWAP_FILE")"
+    success "Swap eingerichtet: ${TUNING_SWAP_FILE} (${current_mb}MB)"
     return 0
 }
 
@@ -293,6 +451,27 @@ tuning_systemd_running() {
     [ -d /run/systemd/system ]
 }
 
+# Holt die letzte Sicherung einer Datei zurueck.
+tuning_restore_file() {
+    local file="$1"
+    local backup_dir="${BACKUP_DIR:-/var/backups/serversetup}"
+    local newest
+
+    newest=$(ls -1t "$backup_dir"/$(echo "$file" | tr '/' '_').*.bak 2>/dev/null | head -n1)
+    if [ -z "$newest" ]; then
+        error "Keine Sicherung für $file gefunden - bitte manuell prüfen!"
+        return 1
+    fi
+
+    if cp -p "$newest" "$file" 2>/dev/null; then
+        success "$file aus $newest wiederhergestellt."
+        return 0
+    fi
+
+    error "Wiederherstellung von $file fehlgeschlagen!"
+    return 1
+}
+
 tuning_apply_journald() {
     local maxuse
 
@@ -302,6 +481,15 @@ tuning_apply_journald() {
     fi
 
     maxuse="$(config_get TUNING_JOURNALD_MAXUSE 200M)"
+
+    # Der Wert landet ungeprueft in "SystemMaxUse=" - ein Tippfehler
+    # ("200MB") macht die journald-Konfiguration unparsbar. Deshalb wird das
+    # Format hier streng geprueft.
+    if ! [[ "$maxuse" =~ ^[0-9]+[KMG]?$ ]]; then
+        error "Ungültiger TUNING_JOURNALD_MAXUSE-Wert: '$maxuse'"
+        warning "Erlaubt sind eine Zahl mit optionalem K, M oder G (z. B. 200M, 2G, 500000)."
+        return 2
+    fi
 
     run_cmd mkdir -p "$TUNING_JOURNALD_DIR"
 
@@ -322,6 +510,14 @@ EOF
 
         chmod 0644 "$TUNING_JOURNALD_FILE" 2>/dev/null || true
         log_action "TUNING" "journald konfiguriert: $TUNING_JOURNALD_FILE"
+
+        # Nach dem Schreiben pruefen: die Datei muss den Zielwert wirklich
+        # enthalten. Sonst wird sie zurueckgerollt.
+        if ! grep -q "^SystemMaxUse=${maxuse}$" "$TUNING_JOURNALD_FILE" 2>/dev/null; then
+            error "journald-Konfiguration enthält den Zielwert nicht - die Datei wird zurückgerollt."
+            tuning_restore_file "$TUNING_JOURNALD_FILE"
+            return 2
+        fi
     fi
 
     manage_service restart systemd-journald
@@ -341,6 +537,7 @@ EOF
 
 module_main() {
     local do_sysctl=0 do_swap=0 do_journald=0 done_count=0
+    local requested=0
     local done_parts=""
 
     config_bool TUNING_SYSCTL && do_sysctl=1
@@ -351,6 +548,12 @@ module_main() {
         skip "Weder TUNING_SYSCTL noch TUNING_SWAP noch TUNING_JOURNALD gesetzt."
         return 1
     fi
+
+    # Wie viele Teile wurden angefordert? Der Erfolgstext und der
+    # Rückgabewert beziehen sich darauf - nicht auf eine feste Zahl 3.
+    [ "$do_sysctl" = "1" ] && requested=$((requested + 1))
+    [ "$do_swap" = "1" ] && requested=$((requested + 1))
+    [ "$do_journald" = "1" ] && requested=$((requested + 1))
 
     if [ "$do_sysctl" = "1" ]; then
         info "Setze sysctl-Werte..."
@@ -379,11 +582,14 @@ module_main() {
     fi
 
     echo ""
-    if [ "$done_count" -eq 3 ]; then
-        success "System-Tuning abgeschlossen - alle 3 Teile eingerichtet (sysctl, Swap, journald)."
+    if [ "$done_count" -eq "$requested" ]; then
+        success "System-Tuning abgeschlossen - alle $requested Teile eingerichtet: $done_parts"
     else
-        success "System-Tuning abgeschlossen - $done_count von 3 Teilen eingerichtet: $done_parts"
+        warning "System-Tuning abgeschlossen - $done_count von $requested Teilen eingerichtet: $done_parts"
         [ "$done_count" -eq 0 ] && info "Kein Teil wurde eingerichtet."
+        # Mindestens ein angeforderter Teil ist fehlgeschlagen - das ist ein
+        # echter Fehler und kein "nicht anwendbar".
+        return 2
     fi
     return 0
 }
@@ -415,15 +621,36 @@ module_status() {
 # Gibt genau eine Zeile "ZUSTAND|IST|SOLL" aus und sonst nichts.
 # Bewertet wird nur, was die Konfiguration anfordert - ein nicht gesetzter
 # Schalter ist kein Ziel und damit keine Abweichung.
+#
+# Die sysctl-Werte werden gegen den EFFEKTIVEN Wert geprueft
+# ("sysctl -n <key>"), nicht nur gegen das Vorhandensein der Datei: eine
+# Datei kann existieren, während der Wert durch eine andere Datei
+# ueberschrieben wird.
 module_audit() {
     local do_sysctl=0 do_swap=0 do_journald=0 missing=""
+    local line key value effective
 
     config_bool TUNING_SYSCTL && do_sysctl=1
     config_bool TUNING_SWAP && do_swap=1
     config_bool TUNING_JOURNALD && do_journald=1
 
-    if [ "$do_sysctl" = "1" ] && [ ! -f "$TUNING_SYSCTL_FILE" ]; then
-        missing="sysctl-Datei"
+    if [ "$do_sysctl" = "1" ]; then
+        if [ ! -f "$TUNING_SYSCTL_FILE" ]; then
+            missing="sysctl-Datei"
+        else
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                key="${line%%=*}"
+                key="${key// /}"
+                value="${line#*=}"
+                value="${value// /}"
+
+                effective="$(tuning_sysctl_effective "$key" 2>/dev/null)"
+                if [ "$effective" != "$value" ]; then
+                    missing="${missing}${missing:+, }$key ist '$effective' statt $value"
+                fi
+            done <<< "$(tuning_sysctl_plan)"
+        fi
     fi
 
     if [ "$do_swap" = "1" ] && ! tuning_any_swap_active; then
@@ -444,7 +671,7 @@ module_audit() {
     fi
 
     if [ -n "$missing" ]; then
-        echo "abweichung|fehlt: ${missing}|sysctl-Datei, aktiver Swap und journald-Limit gesetzt"
+        echo "abweichung|fehlt: ${missing}|sysctl-Werte, aktiver Swap und journald-Limit gesetzt"
         return 0
     fi
 

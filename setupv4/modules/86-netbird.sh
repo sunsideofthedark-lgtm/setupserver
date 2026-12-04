@@ -60,7 +60,11 @@ netbird_ipv6() {
 }
 
 netbird_connected() {
-    netbird status 2>/dev/null | grep -iq "connected"
+    # Nur die Management-Zeile zaehlt. Ein grep auf "connected" matcht auch
+    # "Disconnected" - der Tunnel stuende dann als verbunden, obwohl er
+    # aus ist. Deshalb wird die Zeile verankert geprueft.
+    netbird status 2>/dev/null \
+        | grep -iqE '^[[:space:]]*Management:[[:space:]]+Connected'
 }
 
 # Altes Tailscale stilllegen - nur wenn mit INSTALL_TAILSCALE ausdrücklich
@@ -275,7 +279,10 @@ module_main() {
     manage_service enable netbird 2>/dev/null || manage_service enable netbird-backend 2>/dev/null || true
     manage_service start netbird 2>/dev/null || manage_service start netbird-backend 2>/dev/null || true
 
-    if ! command -v netbird >/dev/null 2>&1; then
+    # Im Trockenlauf wurde nichts installiert - das Binary kann also nicht
+    # da sein. Die Pruefung wuerde dort einen Fehler melden, den es nicht
+    # gibt, und der ganze Lauf wuerde als fehlgeschlagen enden.
+    if [ "$DRY_RUN" != "1" ] && ! command -v netbird >/dev/null 2>&1; then
         error "NetBird ist nach der Installation nicht verfügbar."
         return 2
     fi

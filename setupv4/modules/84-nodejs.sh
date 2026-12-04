@@ -16,7 +16,8 @@
 # Ist bereits ein Node installiert, wird es angefasst, wenn es aelter als die
 # aktuelle LTS ist (im interaktiven Lauf nach Rueckfrage). Mit NODEJS_MAJOR
 # laesst sich eine bestimmte Reihe festnageln - etwa fuer Anwendungen, die
-# auf einer aelteren LTS bleiben muessen.
+# auf einer aelteren LTS bleiben muessen. Eine festgelegte Version wird ohne
+# Rueckfrage durchgesetzt - auch im nicht-interaktiven Lauf.
 #
 # Config:
 #   INSTALL_NODEJS - Node.js/npm installieren (Default false)
@@ -37,7 +38,17 @@ MODULE_CATEGORY="software"
 MODULE_SWITCH="INSTALL_NODEJS"
 
 # Ist die Zielversion festgenagelt? Dann wird auch ohne Rueckfrage aktualisiert.
+#
+# Wichtig: Beide Variablen werden von node_target_major direkt gesetzt. Der
+# Aufruf darf NICHT in einer Command-Substitution ($( )) stehen - die läuft in
+# einer Subshell und eine dort gesetzte Variable wäre im Elternprozess nicht
+# sichtbar. Genau das war der Grund, warum die Festlegung NODEJS_MAJOR lange
+# wirkungslos blieb.
 NODEJS_PINNED=0
+
+# Die Ziel-Major-Version als Ergebnisvariable (leer = über den
+# NodeSource-Alias "setup_lts.x" auflösen).
+NODE_TARGET_MAJOR=""
 
 # Die Major-Version des installierten Node.js (leer = kein Node vorhanden).
 node_installed_major() {
@@ -60,6 +71,11 @@ node_installed_major() {
 # Die Ziel-Major-Version: entweder festgenagelt (NODEJS_MAJOR) oder die
 # aktuellste LTS aus der offiziellen Liste.
 #
+# Das Ergebnis steht in den globalen Variablen NODE_TARGET_MAJOR und
+# NODEJS_PINNED - nicht auf stdout. Grund: der Aufrufer darf diesen Aufruf
+# nicht in einer Command-Substitution einbetten, sonst ginge NODEJS_PINNED
+# im Elternprozess verloren und die festgelegte Version würde nie greifen.
+#
 # Liefert die Liste nichts (kein Netz, unerwartetes Format), bleibt die
 # Version leer - dann loest der NodeSource-Alias "setup_lts.x" die Auswahl
 # serverseitig auf.
@@ -67,16 +83,17 @@ node_target_major() {
     local pinned="${NODEJS_MAJOR:-}"
     local json major
 
+    NODE_TARGET_MAJOR=""
+    NODEJS_PINNED=0
+
     if [ -n "$pinned" ]; then
         if [[ "$pinned" =~ ^[0-9]+$ ]]; then
             NODEJS_PINNED=1
-            printf '%s' "$pinned"
+            NODE_TARGET_MAJOR="$pinned"
             return 0
         fi
         warning "NODEJS_MAJOR ist ungültig: '$pinned' - es wird die aktuelle LTS verwendet."
     fi
-
-    NODEJS_PINNED=0
 
     json="$(curl -fsSL --max-time 20 https://nodejs.org/dist/index.json 2>/dev/null)" || json=""
     [ -n "$json" ] || return 0
@@ -90,7 +107,7 @@ node_target_major() {
         ''|*[!0-9]*) return 0 ;;
     esac
 
-    printf '%s' "$major"
+    NODE_TARGET_MAJOR="$major"
     return 0
 }
 
@@ -193,38 +210,54 @@ module_main() {
 
     # Die Zielversion ermitteln. Ohne curl geht es nicht - dann bleibt die
     # Zahl leer und der NodeSource-Alias entscheidet.
+    #
+    # Wichtig: der Aufruf steht absichtlich NICHT in einer Command-Substitution.
+    # node_target_major setzt NODE_TARGET_MAJOR und NODEJS_PINNED direkt -
+    # in einer Subshell ginge die Festlegung verloren.
     if command -v curl >/dev/null 2>&1; then
-        target_major="$(node_target_major)"
+        node_target_major
     fi
+    target_major="$NODE_TARGET_MAJOR"
 
     if [ -n "$installed_major" ]; then
-        if [ -z "$target_major" ] || [ "$installed_major" -ge "$target_major" ]; then
+        if [ "$NODEJS_PINNED" = "1" ]; then
+            # Festgelegte Version: sie wird ohne Rueckfrage durchgesetzt -
+            # auch im nicht-interaktiven Lauf.
+            if [ "$installed_major" = "$target_major" ]; then
+                success "Node.js ist bereits installiert: $(node_version) / npm $(npm_version)"
+                info "NODEJS_MAJOR=${target_major} ist festgelegt und bereits aktiv."
+                return 0
+            fi
+
+            warning "Node.js $(node_version) ist installiert, festgelegt ist ${target_major}.x."
+            info "NODEJS_MAJOR=${target_major} ist festgelegt - es wird ohne Rückfrage umgestellt."
+        elif [ -z "$target_major" ] || [ "$installed_major" -ge "$target_major" ]; then
             success "Node.js ist bereits installiert: $(node_version) / npm $(npm_version)"
             if [ -n "$target_major" ]; then
                 info "Die aktuelle LTS ist ${target_major}.x - die vorhandene Version ist aktuell."
             fi
             return 0
-        fi
-
-        # Aelter als die aktuelle LTS.
-        warning "Node.js $(node_version) ist installiert, die aktuelle LTS ist ${target_major}.x."
-        if [ "$NODEJS_PINNED" = "0" ] && [ "$NON_INTERACTIVE" = "1" ]; then
-            info "Nicht-interaktiver Modus - es wird nicht automatisch aktualisiert."
-            echo "     Gezielt aktualisieren: --set NODEJS_MAJOR=${target_major}"
-            return 1
-        fi
-        if [ "$NODEJS_PINNED" = "0" ]; then
+        else
+            # Aelter als die aktuelle LTS.
+            warning "Node.js $(node_version) ist installiert, die aktuelle LTS ist ${target_major}.x."
+            if [ "$NON_INTERACTIVE" = "1" ]; then
+                info "Nicht-interaktiver Modus - es wird nicht automatisch aktualisiert."
+                echo "     Gezielt aktualisieren: --set NODEJS_MAJOR=${target_major}"
+                return 1
+            fi
             if ! ask_yes_no "Auf die aktuelle LTS (${target_major}.x) aktualisieren?" "y"; then
                 skip "Node.js bleibt auf $(node_version)."
                 return 0
             fi
-        else
-            info "NODEJS_MAJOR=${target_major} ist festgelegt - es wird aktualisiert."
         fi
     fi
 
     if [ -n "$target_major" ]; then
-        info "Installiere Node.js ${target_major}.x (aktuelle LTS) und npm..."
+        if [ "$NODEJS_PINNED" = "1" ]; then
+            info "Installiere festgelegte Node.js ${target_major}.x und npm..."
+        else
+            info "Installiere Node.js ${target_major}.x (aktuelle LTS) und npm..."
+        fi
     else
         info "Installiere die aktuellste Node.js LTS und npm..."
     fi
@@ -268,7 +301,8 @@ module_audit() {
     installed_major="$(node_installed_major)"
 
     if [ -n "$installed_major" ] && command -v curl >/dev/null 2>&1; then
-        target_major="$(node_target_major)"
+        node_target_major
+        target_major="$NODE_TARGET_MAJOR"
     fi
 
     if [ -z "$installed_major" ]; then
@@ -277,8 +311,15 @@ module_audit() {
     fi
 
     if command -v npm >/dev/null 2>&1; then
-        if [ -n "$target_major" ] && [ "$installed_major" -lt "$target_major" ]; then
-            echo "abweichung|node $(node_version), aktuelle LTS ist ${target_major}.x|node veraltet"
+        if [ "$NODEJS_PINNED" = "1" ]; then
+            # Festgelegt ist genau eine Version - jede andere ist eine
+            # Abweichung, auch eine neuere.
+            if [ -n "$target_major" ] && [ "$installed_major" != "$target_major" ]; then
+                echo "abweichung|node $(node_version)|node ${target_major}.x (festgelegt über NODEJS_MAJOR)"
+                return 0
+            fi
+        elif [ -n "$target_major" ] && [ "$installed_major" -lt "$target_major" ]; then
+            echo "abweichung|node $(node_version)|node ${target_major}.x (aktuelle LTS)"
             return 0
         fi
         echo "ok|node $(node_version) / npm $(npm_version)"

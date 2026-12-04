@@ -24,9 +24,13 @@ TARGET_TZ=""
 
 timezone_current() {
     local tz
-    tz=$(timedatectl show --property=Timezone --value 2>/dev/null \
-         || cat /etc/timezone 2>/dev/null \
-         || echo "Unbekannt")
+    # timedatectl kann erfolgreich laufen und trotzdem nichts liefern -
+    # deshalb wird die Ausgabe geprüft und notfalls /etc/timezone gelesen.
+    tz=$(timedatectl show --property=Timezone --value 2>/dev/null)
+    if [ -z "$tz" ]; then
+        tz=$(cat /etc/timezone 2>/dev/null)
+    fi
+    [ -n "$tz" ] || tz="Unbekannt"
     echo "$tz"
 }
 
@@ -89,18 +93,46 @@ timezone_ask() {
 
 timezone_apply() {
     local tz="$1"
+    local now
 
     info "Setze Zeitzone auf '$tz'..."
     create_backup "/etc/timezone"
 
     if command -v timedatectl >/dev/null 2>&1; then
-        run_cmd timedatectl set-timezone "$tz"
-        # NTP-Synchronisation mit aktivieren - ohne sie driftet die Uhr
-        run_cmd timedatectl set-ntp true
+        if ! run_cmd timedatectl set-timezone "$tz"; then
+            error "Zeitzone konnte nicht gesetzt werden"
+            return 1
+        fi
+        # NTP-Synchronisation mit aktivieren - ohne sie driftet die Uhr.
+        # Ein Fehler hier ist kein Grund für einen Abbruch: die Zeitzone
+        # selbst ist bereits gesetzt.
+        if ! run_cmd timedatectl set-ntp true; then
+            warning "NTP-Synchronisation konnte nicht aktiviert werden."
+        fi
     else
         # Distributionen ohne timedatectl
-        run_cmd ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime
-        run_eval "echo '$tz' > /etc/timezone"
+        if ! run_cmd ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime; then
+            error "Zeitzone konnte nicht gesetzt werden (/etc/localtime)"
+            return 1
+        fi
+        if ! run_eval "echo '$tz' > /etc/timezone"; then
+            error "Zeitzone konnte nicht geschrieben werden (/etc/timezone)"
+            return 1
+        fi
+    fi
+
+    # Ist-Zustand gegen das Ziel pruefen - timedatectl kann den Fehler
+    # stillschweigend schlucken (z. B. wenn systemd nicht laeuft).
+    #
+    # Im Trockenlauf wird nichts geaendert - die Zeitzone bleibt also zwingend
+    # die alte, und die Pruefung wuerde immer fehlschlagen. Im Trockenlauf
+    # gibt es deshalb nichts zu verifizieren.
+    if [ "$DRY_RUN" != "1" ]; then
+        now="$(timezone_current)"
+        if [ "$now" != "$tz" ]; then
+            error "Zeitzone ist '$now', erwartet '$tz'"
+            return 1
+        fi
     fi
 
     log_action "TIMEZONE" "Zeitzone geändert auf $tz"

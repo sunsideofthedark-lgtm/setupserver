@@ -11,6 +11,11 @@
 # unattended-upgrades installierter neuer Kernel, der ohne Neustart
 # nicht aktiv wird.
 #
+# ACHTUNG: die Funktion ist ein invertiertes Praedikat. 0 heisst "KEIN
+# Neustart noetig", 1 heisst "Neustart noetig". Jede Verwendung muss die
+# Inversion mitdenken - der Name darf nicht umgedeutet werden, weil
+# setup.sh und das Verify-Modul die alte Semantik verwenden.
+#
 # Rückgabe:  0 = kein Neustart nötig
 #            1 = Neustart nötig, Begründung in $REBOOT_REASONS
 REBOOT_REASONS=""
@@ -58,29 +63,102 @@ reboot_required() {
 }
 
 # Maskiert Geheimnisse in einer Befehlszeile, bevor sie protokolliert wird.
-# Ohne das landen Passphrasen (ssh-keygen -N ...) und Setup-Keys
-# (netbird up --setup-key ...) im Klartext im Logfile.
+# Ohne das landen Passphrasen (ssh-keygen -N ...), Setup-Keys
+# (netbird up --setup-key ...) und API-Tokens im Klartext im Logfile.
 #
-# Ersetzt den Wert nach den bekannten Geheimnis-Optionen durch ****.
+# Abgedeckt sind:
+#   * "--schluessel wert"      (getrenntes Wort)
+#   * "--schluessel=wert"      (Wert haengt am Schluessel)
+#   * "-Nwert"                 (Kurzoption mit angeklebtem Wert)
+#   * "NAME=wert"             (Umgebungszuweisung vor dem Kommando)
+#   * "docker login -p wert"  (Kurzoption mit eigenem Wertewort)
 mask_command_secrets() {
     local cmd="$1"
     local -a parts=()
-    local part mask_next=0
+    local part mask_next=0 base_cmd="" seen_cmd=0
 
     read -ra parts <<< "$cmd"
 
     for part in "${parts[@]}"; do
+        # 1) Umgebungszuweisung vor dem Kommando: NAME=wert
+        if [ "$seen_cmd" = "0" ]; then
+            case "$part" in
+                [A-Za-z_]*=*)
+                    if secret_variable_name "${part%%=*}"; then
+                        part="${part%%=*}=****"
+                    fi
+                    printf '%s ' "$part"
+                    continue
+                    ;;
+                -*)
+                    : # noch kein Kommando - eine Option direkt vorne
+                    ;;
+                *)
+                    seen_cmd=1
+                    base_cmd="$(basename -- "$part" 2>/dev/null)"
+                    ;;
+            esac
+        fi
+
+        # 2) Der Wert des vorigen Schluessels wird maskiert
         if [ "$mask_next" = "1" ]; then
             part="****"
             mask_next=0
         fi
+
+        # 3) "--schluessel=wert"
         case "$part" in
-            -N|--password|--passphrase|--token|--setup-key|--api-key|--secret|--key)
-                mask_next=1
+            --password=*|--passphrase=*|--token=*|--setup-key=*|--api-key=*|\
+            --secret=*|--key=*|--pass=*)
+                part="${part%%=*}=****"
                 ;;
         esac
+
+        # 4) Kurzoption mit angeklebtem Wert: "-Nwert", "-pwert"
+        case "$part" in
+            -N?*)
+                part="-N****"
+                ;;
+            -p?*)
+                # "-p" traegt nur bei docker ein Geheimnis (docker login -p).
+                # Bei iptables ("-p tcp") waere das Maskieren falsch.
+                if [ "$base_cmd" = "docker" ]; then
+                    part="-p****"
+                fi
+                ;;
+        esac
+
+        # 5) Schluessel, dessen Wert im naechsten Wort steht
+        case "$part" in
+            -N|--password|--passphrase|--token|--setup-key|--api-key|\
+            --secret|--key|--pass)
+                mask_next=1
+                ;;
+            -p)
+                if [ "$base_cmd" = "docker" ]; then
+                    mask_next=1
+                fi
+                ;;
+        esac
+
         printf '%s ' "$part"
     done | sed 's/ $//'
+}
+
+# Heisst der Name einer Umgebungsvariablen nach einem Geheimnis?
+#
+# Bewusst nicht jede Variable mit "KEY" im Namen: SSH_KEY_TYPE oder
+# GIT_KEY_COMMENT_DOMAIN sind keine Geheimnisse und sollen im Log lesbar
+# bleiben.
+secret_variable_name() {
+    local name="$1"
+    case "$name" in
+        *TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*PASSKEY*|*CREDENTIAL*|\
+        *API_KEY*|*ACCESS_KEY*|*PRIVATE_KEY*|*SETUP_KEY*|*SPK*)
+            return 0
+            ;;
+    esac
+    return 1
 }
 
 # Führt einen Befehl aus - im Dry-Run-Modus wird nur angezeigt.
@@ -115,15 +193,19 @@ detect_os() {
         OS_NAME="$PRETTY_NAME"
         debug "OS erkannt über /etc/os-release: $OS_NAME"
     elif [ -f /etc/redhat-release ]; then
+        # Praktisch unerreichbar: /etc/os-release gibt es auf allen
+        # unterstuetzten Distributionen. Der Zweig bleibt als Reserve.
         OS_ID="rhel"
         OS_NAME=$(cat /etc/redhat-release)
         debug "OS erkannt über /etc/redhat-release: $OS_NAME"
     elif [ -f /etc/debian_version ]; then
+        # Ebenfalls praktisch unerreichbar - Reserve fuer minimale Systeme.
         OS_ID="debian"
         OS_NAME="Debian $(cat /etc/debian_version)"
         debug "OS erkannt über /etc/debian_version: $OS_NAME"
     else
-        fatal "Betriebssystem konnte nicht erkannt werden"
+        error "Betriebssystem konnte nicht erkannt werden"
+        return 1
     fi
 
     case "$OS_ID" in
@@ -193,7 +275,9 @@ detect_os() {
         *)
             error "Nicht unterstützte Distribution: $OS_ID"
             info "Unterstützt: Ubuntu, Debian, CentOS, RHEL, Rocky, Alma, Fedora, openSUSE, SLES, Arch"
-            exit 1
+            # Kein Abbruch des Skripts: die Funktion meldet den Fehler und
+            # gibt ihn zurueck. So bleibt sie aufrufbar und testbar.
+            return 1
             ;;
     esac
 
@@ -217,6 +301,9 @@ manage_service() {
 
     case "$SERVICE_MANAGER" in
         systemctl) systemctl $action $service ;;
+        # Der Zweig ist derzeit unerreichbar: detect_os setzt den
+        # Service-Manager in jedem Distributionszweig auf systemctl.
+        # Er bleibt als Reserve fuer Systeme ohne systemd.
         service)   service $service $action ;;
         *)
             error "Unbekannter Service-Manager: $SERVICE_MANAGER"
@@ -271,6 +358,10 @@ is_package_installed() {
 }
 
 # Paket-Installation mit OS-spezifischen Besonderheiten und Wiederholungsversuchen
+#
+# Rueckgabe: 0 = Paket installiert, 1 = Installation nicht moeglich oder
+#            fehlgeschlagen. Der Wert 1 bedeutet "nicht anwendbar" fuer den
+#            Aufrufer - das Modul entscheidet dann ueber Skip oder Fehler.
 install_package() {
     local package="$1"
     local alt_package="$2"
@@ -289,14 +380,20 @@ install_package() {
     while [ $retry_count -lt $max_retries ]; do
         case "$OS_ID" in
             ubuntu|debian)
-                if eval "$PKG_INSTALL $package"; then
-                    log_action "INSTALL" "Successfully installed: $package"
+                # Auch hier wird der Alternativname ausgewertet - sonst
+                # waere der Zweig inkonsistent zu den anderen Distributionen.
+                if eval "$PKG_INSTALL ${alt_package:-$package}"; then
+                    log_action "INSTALL" "Successfully installed: ${alt_package:-$package}"
                     return 0
                 fi
                 ;;
             centos|rhel|rocky|almalinux)
                 case "$package" in
                     ufw)
+                        # Reserve: die Firewall- und Auto-Update-Module
+                        # verzweigen selbst nach der Distribution und
+                        # fragen hier nicht an. Der Fall bleibt als
+                        # Rueckfall fuer direkte Aufrufe.
                         warning "UFW ist nicht verfügbar. Verwende firewalld."
                         if eval "$PKG_INSTALL firewalld"; then
                             log_action "INSTALL" "Successfully installed: firewalld (instead of ufw)"
@@ -304,6 +401,8 @@ install_package() {
                         fi
                         ;;
                     unattended-upgrades)
+                        # Ebenfalls Reserve - das Modul installiert unter
+                        # CentOS direkt yum-cron.
                         if eval "$PKG_INSTALL yum-cron"; then
                             log_action "INSTALL" "Successfully installed: yum-cron"
                             return 0
@@ -359,8 +458,10 @@ install_package() {
             arch)
                 case "$package" in
                     unattended-upgrades)
+                        # Unter Arch gibt es das Paket nicht. Das ist kein
+                        # Erfolg - das Modul ueberspringt die Einrichtung.
                         warning "Automatische Updates sind unter Arch nicht verfügbar. Überspringe."
-                        return 0
+                        return 1
                         ;;
                     *)
                         if eval "$PKG_INSTALL ${alt_package:-$package}"; then

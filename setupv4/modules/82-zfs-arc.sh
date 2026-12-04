@@ -10,6 +10,10 @@
 # Einstellung wird sofort gesetzt (/sys) und dauerhaft hinterlegt
 # (/etc/modprobe.d/zfs.conf), damit sie einen Reboot übersteht.
 #
+# Die Persistenzdatei wird NICHT überschrieben: die Zeile mit der
+# ARC-Option wird angepasst, alle anderen Optionen des Admins bleiben
+# erhalten.
+#
 # Config:
 #   INSTALL_ZFS_ARC - ARC-Cache konfigurieren (Default false)
 #
@@ -56,8 +60,92 @@ zfs_show_current() {
     fi
 }
 
+# Der RAM in GB (0 = nicht ermittelbar).
+zfs_total_ram_gb() {
+    local mb
+    mb="$(awk '/MemTotal/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null)"
+    case "$mb" in
+        ''|*[!0-9]*) echo 0; return 0 ;;
+    esac
+    echo $((mb / 1024))
+}
+
+# Schreibt die ARC-Option in die modprobe-Datei.
+#
+# Die Datei wird NICHT überschrieben: eine bestehende "options zfs"-Zeile
+# wird um zfs_arc_max ergänzt (oder der vorhandene Wert ersetzt), alle
+# anderen Zeilen bleiben unverändert. Ohne vorhandene Datei wird eine Zeile
+# angelegt.
+zfs_write_modprobe_conf() {
+    local conf="$1" bytes="$2"
+    local tmp
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${C_MAGENTA}[DRY-RUN] würde ${conf} anpassen (options zfs zfs_arc_max=${bytes})${C_RESET}" >&2
+        return 0
+    fi
+
+    if ! mkdir -p "$(dirname "$conf")"; then
+        error "Das Verzeichnis $(dirname "$conf") konnte nicht angelegt werden."
+        return 1
+    fi
+
+    tmp="$(mktemp "${conf}.XXXXXX" 2>/dev/null)" || {
+        error "Es konnte keine temporäre Datei für ${conf} angelegt werden."
+        return 1
+    }
+
+    if [ -f "$conf" ]; then
+        if ! awk -v bytes="$bytes" '
+            /^[[:space:]]*options[[:space:]]+zfs/ {
+                if (!done) {
+                    line = $0
+                    if (line ~ /zfs_arc_max[[:space:]]*=/) {
+                        sub(/zfs_arc_max[[:space:]]*=[[:space:]]*[0-9]+/, "zfs_arc_max=" bytes, line)
+                    } else {
+                        line = line " zfs_arc_max=" bytes
+                    }
+                    print line
+                    done = 1
+                }
+                next
+            }
+            { print }
+        ' "$conf" > "$tmp"; then
+            rm -f "$tmp"
+            error "Die bestehende Datei ${conf} konnte nicht gelesen werden."
+            return 1
+        fi
+    else
+        printf 'options zfs zfs_arc_max=%s\n' "$bytes" > "$tmp" || {
+            rm -f "$tmp"
+            error "Die Datei ${conf} konnte nicht geschrieben werden."
+            return 1
+        }
+    fi
+
+    # Es muss eine "options zfs"-Zeile vorhanden sein - sonst fehlt die
+    # Option nach dem Reboot völlig.
+    if ! grep -qE '^[[:space:]]*options[[:space:]]+zfs' "$tmp"; then
+        printf 'options zfs zfs_arc_max=%s\n' "$bytes" >> "$tmp" || {
+            rm -f "$tmp"
+            error "Die Datei ${conf} konnte nicht ergänzt werden."
+            return 1
+        }
+    fi
+
+    if ! cat "$tmp" > "$conf"; then
+        rm -f "$tmp"
+        error "Die Datei ${conf} konnte nicht geschrieben werden."
+        return 1
+    fi
+
+    rm -f "$tmp"
+    return 0
+}
+
 module_main() {
-    local zfs_cache_gb cache_bytes
+    local zfs_cache_gb cache_bytes effective_bytes total_ram_gb
 
     if ! module_switch_enabled INSTALL_ZFS_ARC; then
         skip "ZFS ARC-Cache ist nicht aktiviert (INSTALL_ZFS_ARC=false)."
@@ -94,15 +182,39 @@ module_main() {
     cache_bytes=$((zfs_cache_gb * 1024 * 1024 * 1024))
 
     # Temporär setzen
-    run_eval "echo '${cache_bytes}' > ${ZFS_ARC_PARAM}"
-    if [ "$DRY_RUN" != "1" ]; then
-        success "ZFS ARC-Cache temporär auf ${zfs_cache_gb}GB gesetzt."
+    if ! run_eval "echo '${cache_bytes}' > ${ZFS_ARC_PARAM}"; then
+        error "zfs_arc_max konnte nicht gesetzt werden (Modul 'zfs' nicht geladen?)."
+        return 2
     fi
 
-    # Permanent in /etc/modprobe.d/zfs.conf
+    if [ "$DRY_RUN" != "1" ]; then
+        # Der WIRKLICHE Wert wird geprüft - ein Schreibfehler (z. B. weil
+        # das Modul nicht geladen ist) darf nicht als Erfolg gemeldet
+        # werden.
+        effective_bytes="$(cat "$ZFS_ARC_PARAM" 2>/dev/null || echo "")"
+        if [ "$effective_bytes" != "$cache_bytes" ]; then
+            error "zfs_arc_max wurde nicht übernommen (erwartet ${cache_bytes}, gesetzt ${effective_bytes:-unbekannt})."
+            return 2
+        fi
+
+        success "ZFS ARC-Cache temporär auf ${zfs_cache_gb}GB gesetzt."
+
+        # ZFS begrenzt den ARC standardmäßig auf 50 % des RAMs - ein
+        # größerer Wert hätte keine Wirkung und wäre eine falsche Zusage.
+        total_ram_gb="$(zfs_total_ram_gb)"
+        if [ "$total_ram_gb" -gt 0 ] && [ "$zfs_cache_gb" -gt $((total_ram_gb / 2)) ]; then
+            warning "Der gewünschte Wert (${zfs_cache_gb}GB) liegt über 50 % des RAMs (${total_ram_gb}GB)."
+            warning "ZFS begrenzt den ARC ohnehin auf 50 % - der Wert hat also keine Wirkung."
+        fi
+    fi
+
+    # Permanent in /etc/modprobe.d/zfs.conf - die übrigen Optionen des
+    # Admins bleiben erhalten.
     create_backup "$ZFS_ARC_CONF"
-    run_cmd mkdir -p /etc/modprobe.d
-    run_eval "echo 'options zfs zfs_arc_max=${cache_bytes}' > ${ZFS_ARC_CONF}"
+    if ! zfs_write_modprobe_conf "$ZFS_ARC_CONF" "$cache_bytes"; then
+        error "Die Persistenzdatei ${ZFS_ARC_CONF} konnte nicht angepasst werden."
+        return 2
+    fi
     if [ "$DRY_RUN" != "1" ]; then
         success "ZFS ARC-Cache permanent in ${ZFS_ARC_CONF} konfiguriert."
     fi
@@ -141,8 +253,11 @@ module_status() {
 # Gibt genau eine Zeile "ZUSTAND|ZIELZUSTAND|BEGRUENDUNG" aus und sonst nichts:
 # show_audit ruft diese Funktion per $( ) auf, jedes zusaetzliche Output wuerde
 # die Tabelle zerreissen.
+#
+# Geprüft werden BEIDES: der Laufzeitwert UND die Persistenzdatei. Ein
+# gesetzter Wert, der den Reboot nicht übersteht, ist kein Zielzustand.
 module_audit() {
-    local current_arc_max current_arc_gb
+    local current_arc_max current_arc_gb missing=""
 
     if ! zfs_available; then
         echo "info|ARC-Cache nicht anwendbar|kein ZFS-Dateisystem auf diesem Server"
@@ -155,12 +270,25 @@ module_audit() {
     fi
 
     current_arc_max=$(cat "$ZFS_ARC_PARAM" 2>/dev/null || echo "")
-    if [ -n "$current_arc_max" ] && [ "$current_arc_max" -gt 0 ] 2>/dev/null; then
-        current_arc_gb=$((current_arc_max / 1024 / 1024 / 1024))
-        echo "ok|zfs_arc_max auf ${current_arc_gb}GB begrenzt"
+    if [ -z "$current_arc_max" ] || ! [ "$current_arc_max" -gt 0 ] 2>/dev/null; then
+        echo "abweichung|INSTALL_ZFS_ARC ist gesetzt, ZFS laeuft mit dem Standard von 50% des RAMs|zfs_arc_max nicht gesetzt"
         return 0
     fi
 
-    echo "abweichung|INSTALL_ZFS_ARC ist gesetzt, ZFS laeuft mit dem Standard von 50% des RAMs|zfs_arc_max nicht gesetzt"
+    current_arc_gb=$((current_arc_max / 1024 / 1024 / 1024))
+
+    # Die Persistenz: nach einem Reboot muss derselbe Wert wieder da sein.
+    if [ ! -f "$ZFS_ARC_CONF" ]; then
+        missing="die Einstellung übersteht den Reboot nicht (${ZFS_ARC_CONF} fehlt)"
+    elif ! grep -qE "zfs_arc_max[[:space:]]*=[[:space:]]*${current_arc_max}([^0-9]|$)" "$ZFS_ARC_CONF" 2>/dev/null; then
+        missing="die Einstellung übersteht den Reboot nicht (${ZFS_ARC_CONF} enthält zfs_arc_max=${current_arc_max} nicht)"
+    fi
+
+    if [ -n "$missing" ]; then
+        echo "abweichung|$missing|zfs_arc_max auf ${current_arc_gb}GB begrenzt (auch persistent)"
+        return 0
+    fi
+
+    echo "ok|zfs_arc_max auf ${current_arc_gb}GB begrenzt (auch persistent)"
     return 0
 }

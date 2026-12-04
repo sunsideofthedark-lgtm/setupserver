@@ -56,17 +56,25 @@ module_main() {
 }
 
 module_status() {
-    local today
+    local today stamp_short
     today="$(date +%Y-%m-%d)"
+    stamp_short="$(date +'%b %d %Y')"
 
     # Prüfe, ob heute schon aktualisiert wurde - das Log ist je nach
-    # Distribution ein anderes.
-    if [ -f /var/log/apt/history.log ] && grep -q "$today" /var/log/apt/history.log 2>/dev/null; then
+    # Distribution ein anderes:
+    #   apt   "Start-Date: 2026-12-04 08:00:00 UTC"
+    #   dnf   "2026-12-04T08:00:00..."
+    #   yum   "Dec 04 2026"
+    #
+    # Der alte Abgleich suchte nur nach "JJJJ-MM-TT" - das Apt-Log schreibt
+    # dieses Format zwar, das Datum stand dort aber nie allein in der Zeile.
+    if [ -f /var/log/apt/history.log ] \
+       && grep -qF "Start-Date: $today" /var/log/apt/history.log 2>/dev/null; then
         echo "heute aktualisiert (apt)"
-    elif [ -f /var/log/yum.log ] && grep -q "$today" /var/log/yum.log 2>/dev/null; then
-        echo "heute aktualisiert (yum)"
-    elif [ -f /var/log/dnf.log ] && grep -q "$today" /var/log/dnf.log 2>/dev/null; then
+    elif [ -f /var/log/dnf.log ] && grep -qF "$today" /var/log/dnf.log 2>/dev/null; then
         echo "heute aktualisiert (dnf)"
+    elif [ -f /var/log/yum.log ] && grep -qF "$stamp_short" /var/log/yum.log 2>/dev/null; then
+        echo "heute aktualisiert (yum)"
     else
         echo "heute keine Aktualisierung"
     fi

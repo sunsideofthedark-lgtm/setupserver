@@ -111,12 +111,40 @@ gitssh_has_service() {
     return 1
 }
 
+# Der Kurzname eines eingetragenen Dienstes (z. B. "github" für github.com).
+# Leer, wenn der Dienst nicht in GIT_SSH_SERVICES steht.
+gitssh_service_short() {
+    local wanted="$1" entry rest
+    for entry in "${GITS_SERVICES[@]}"; do
+        [ "${entry%%|*}" = "$wanted" ] || continue
+        rest="${entry#*|}"
+        printf '%s' "${rest%%|*}"
+        return 0
+    done
+    return 1
+}
+
 # Löst den Benutzer auf, für den die Keys erzeugt werden. Reihenfolge wie in
 # setupv3, wo der neu angelegte Benutzer (NEW_USER) verwendet wurde.
+#
+# Wichtig: Ein ausdrücklich gesetzter GIT_SSH_USER muss existieren. Vorher
+# fiel das Modul stillschweigend auf root zurück - ein Tippfehler erzeugte
+# die Keys für root statt für den Admin, ohne jede Fehlermeldung.
 gitssh_resolve_user() {
-    local candidate
+    local configured candidate
 
-    for candidate in "$(config_get GIT_SSH_USER "")" "$ADMIN_USER" "root"; do
+    configured="$(config_get GIT_SSH_USER "")"
+    if [ -n "$configured" ]; then
+        if [ "$configured" = "root" ] || id -u "$configured" >/dev/null 2>&1; then
+            echo "$configured"
+            return 0
+        fi
+        error "GIT_SSH_USER ist auf '${configured}' gesetzt, aber dieser Benutzer existiert nicht."
+        error "Es wird NICHT auf root zurueckgefallen - bitte den Namen korrigieren."
+        return 1
+    fi
+
+    for candidate in "$ADMIN_USER" "root"; do
         [ -z "$candidate" ] && continue
         if [ "$candidate" = "root" ] || id -u "$candidate" >/dev/null 2>&1; then
             echo "$candidate"
@@ -152,8 +180,12 @@ gitssh_git_email() {
 }
 
 # Setzt git config fuer den Zielbenutzer, ohne bestehende Werte zu zerstoeren.
+#
+# $1 = Benutzer, $2 = Kurzname des Git-Dienstes (fuer die E-Mail-Adresse).
+# Das Home-Verzeichnis wird bewusst nicht uebergeben: git config --global
+# schreibt ohnehin in das Home des Benutzers, in das sudo -u laeuft.
 gitssh_set_git_identity() {
-    local user="$1" home="$2" short="$3"
+    local user="$1" short="$2"
     local git_name git_email
 
     command -v git >/dev/null 2>&1 || {
@@ -385,6 +417,87 @@ gitssh_write_apt_source() {
     return 0
 }
 
+# Lädt den Keyring der GitHub CLI herunter und prüft ihn.
+#
+# SICHERHEIT: Der Keyring wird von apt benutzt, um die Pakete der GitHub CLI
+# zu prüfen. Ein ungeprüft geladener Keyring wäre eine Einfalltür: Wer ihn
+# austauscht, kann eigene Pakete einschleusen. Geprüft wird deshalb der
+# Fingerprint - die offiziell von GitHub dokumentierten Werte sind:
+#   2C6106201985B60E6C7AC87323F3D4EA75716059
+#   7F38BBB59D064DBCB3D84D725612B36462313325
+# (Der Keyring kann beide Schluessel enthalten - die Rotation von 2026 hat
+# einen zweiten hinzugefuegt.)
+GITS_CLI_KEYRING_URL="https://cli.github.com/packages/githubcli-archive-keyring.gpg"
+GITS_CLI_KEYRING_FILE="/usr/share/keyrings/githubcli-archive-keyring.gpg"
+GITS_CLI_KEY_FINGERPRINTS="2C6106201985B60E6C7AC87323F3D4EA75716059 7F38BBB59D064DBCB3D84D725612B36462313325"
+
+gitssh_fetch_cli_keyring() {
+    local tmp fingerprints fingerprint known found=0
+
+    tmp="$(mktemp 2>/dev/null)" || tmp=""
+    if [ -z "$tmp" ]; then
+        error "Temporärdatei für den Keyring konnte nicht angelegt werden."
+        return 1
+    fi
+
+    if ! curl -fsSL "$GITS_CLI_KEYRING_URL" -o "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        error "Der Keyring der GitHub CLI konnte nicht geladen werden: ${GITS_CLI_KEYRING_URL}"
+        return 1
+    fi
+
+    # Ohne gpg laesst sich der Fingerprint nicht bestimmen. Dann wird
+    # gewarnt - apt prueft die Pakete immerhin mit dem Keyring selbst.
+    if ! command -v gpg >/dev/null 2>&1; then
+        warning "gpg ist nicht installiert - der Fingerprint des Keyrings konnte nicht geprüft werden."
+        warning "Offiziell dokumentierte Fingerprints: ${GITS_CLI_KEY_FINGERPRINTS}"
+    else
+        fingerprints="$(gpg --show-keys --with-colons "$tmp" 2>/dev/null \
+            | grep -E '^fpr:::::::::[0-9A-F]+:' \
+            | cut -d: -f10 | sort -u)"
+
+        if [ -z "$fingerprints" ]; then
+            rm -f "$tmp"
+            error "Der geladene Keyring enthält keinen lesbaren Fingerprint - er wird nicht verwendet."
+            return 1
+        fi
+
+        for fingerprint in $fingerprints; do
+            known=0
+            for candidate in $GITS_CLI_KEY_FINGERPRINTS; do
+                [ "$fingerprint" = "$candidate" ] && known=1
+            done
+            if [ "$known" != "1" ]; then
+                rm -f "$tmp"
+                error "Unbekannter Fingerprint im Keyring der GitHub CLI: ${fingerprint}"
+                error "Erwartet wird einer von: ${GITS_CLI_KEY_FINGERPRINTS}"
+                error "Der Keyring wird nicht verwendet - bitte die Verbindung pruefen."
+                return 1
+            fi
+            found=1
+        done
+
+        if [ "$found" = "1" ]; then
+            success "Fingerprint des Keyrings geprüft: $(printf '%s' "$fingerprints" | tr '\n' ' ')"
+        fi
+    fi
+
+    if ! run_cmd mkdir -p "$(dirname "$GITS_CLI_KEYRING_FILE")"; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if ! run_cmd cp "$tmp" "$GITS_CLI_KEYRING_FILE"; then
+        rm -f "$tmp"
+        error "Der Keyring konnte nicht nach ${GITS_CLI_KEYRING_FILE} kopiert werden."
+        return 1
+    fi
+    rm -f "$tmp"
+
+    run_cmd chmod go+r "$GITS_CLI_KEYRING_FILE"
+    return 0
+}
+
 # Installiert die GitHub CLI je nach Distribution - nur für github.com
 gitssh_install_cli() {
     local apt_list
@@ -394,8 +507,7 @@ gitssh_install_cli() {
         ubuntu|debian)
             apt_list="/etc/apt/sources.list.d/github-cli.list"
 
-            run_cmd curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-                -o /usr/share/keyrings/githubcli-archive-keyring.gpg || return 1
+            gitssh_fetch_cli_keyring || return 1
 
             # Die Architektur ist bereits aufgeloest - die Zeile entsteht
             # ohne Command-Substitution und damit ohne "Malformed entry".
@@ -445,13 +557,24 @@ gitssh_test_connection() {
         return 0
     fi
 
-    sudo -u "$target_user" ssh -T "git@${host}" 2>&1 | grep -q "successfully authenticated"
+    # BatchMode=yes verhindert, dass ssh auf eine Passwortabfrage wartet -
+    # ohne das blieb der Aufruf haengen, wenn der Benutzer den ssh-keyscan
+    # abgelehnt hat und der Host-Key deshalb nicht in known_hosts steht.
+    # StrictHostKeyChecking=yes bricht in dem Fall sofort ab, statt den
+    # Host-Key ungeprueft zu uebernehmen.
+    sudo -u "$target_user" ssh -T \
+        -o BatchMode=yes \
+        -o StrictHostKeyChecking=yes \
+        -o ConnectTimeout=15 \
+        "git@${host}" 2>&1 | grep -q "successfully authenticated"
 }
 
 # Entfernt den zu <host> gehörenden Block aus einer ssh_config-Datei und
 # schreibt das Ergebnis auf stdout: von der "Host <host>"-Zeile bis zur
 # nächsten "Host"-Zeile bzw. bis zum Dateiende. Der Aufrufer ersetzt damit
 # atomar, statt zu duplizieren.
+#
+# $1 = Datei; "-" liest aus stdin
 gitssh_strip_host_block() {
     local config_file="$1"
     local host="$2"
@@ -477,13 +600,19 @@ gitssh_strip_host_block() {
 # Legt die Blöcke in die ssh_config: je Dienst mit eigenem Block ein
 # "Host <hostname>"-Eintrag mit eigenem IdentityFile und IdentitiesOnly yes.
 # Ein zum gleichen Host vorhandener Block wird ersetzt, nicht dupliziert.
+#
+# Wichtig: Die neuen Blöcke stehen VOR dem vorhandenen Inhalt. OpenSSH gilt
+# "first obtained value wins" - ein "Host *"-Block, der weiter oben steht,
+# würde sonst mit seinem "User" oder "IdentityFile" gewinnen und die Werte
+# des Modul-Blocks (User git, eigener IdentityFile) aushebeln.
 gitssh_write_ssh_config() {
     local ssh_dir="$1"
     local target_user="$2"
     local key_comment="$3"
     local config_file="$ssh_dir/config"
-    local entry host short own url block tmp
+    local entry host short own url block tmp rest
     local written=0
+    local blocks="" hosts=""
 
     for entry in "${GITS_SERVICES[@]}"; do
         IFS='|' read -r host short own url <<< "$entry"
@@ -502,47 +631,60 @@ gitssh_write_ssh_config() {
     IdentityFile ~/.ssh/id_ed25519_${short}
     IdentitiesOnly yes"
 
-        if [ "$DRY_RUN" = "1" ]; then
-            echo -e "${C_MAGENTA}[DRY-RUN] würde in ${config_file} den Block für ${host} setzen:${C_RESET}"
-            echo "${block}"
-            echo ""
-            written=1
-            continue
-        fi
-
-        create_backup "$config_file"
-
-        tmp="$(mktemp "${config_file}.XXXXXX" 2>/dev/null)" || tmp=""
-        if [ -z "$tmp" ]; then
-            error "Temporärdatei für die ssh_config konnte nicht angelegt werden."
-            return 2
-        fi
-
-        if [ -f "$config_file" ]; then
-            gitssh_strip_host_block "$config_file" "$host" > "$tmp" || {
-                rm -f "$tmp"
-                error "ssh_config konnte nicht gelesen werden: ${config_file}"
-                return 2
-            }
-        fi
-
-        printf '\n%s\n' "$block" >> "$tmp"
-        if ! cat "$tmp" > "$config_file"; then
-            rm -f "$tmp"
-            error "ssh_config konnte nicht geschrieben werden: ${config_file}"
-            return 2
-        fi
-        rm -f "$tmp"
-
-        gitssh_apply_perms "$target_user" "$config_file" 600
-        success "ssh_config: Block für ${host} gesetzt (IdentitiesOnly yes)"
-        log_action "GIT_SSH" "ssh_config block written for $host"
+        blocks="${blocks}${block}"$'\n\n'
+        hosts="${hosts}${host}"$'\n'
         written=1
     done
 
     if [ "$written" = "0" ]; then
         debug "Kein Dienst mit eigenem Block - die ssh_config bleibt unverändert."
+        return 0
     fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${C_MAGENTA}[DRY-RUN] würde in ${config_file} die Blöcke voranstellen:${C_RESET}"
+        printf '%s\n' "$blocks"
+        return 0
+    fi
+
+    create_backup "$config_file"
+
+    # Bestehende Blöcke der betroffenen Hosts entfernen (Ersetzen, nicht
+    # Verdoppeln) - der Rest der Datei bleibt unangetastet.
+    rest=""
+    if [ -f "$config_file" ]; then
+        rest="$(cat "$config_file" 2>/dev/null || true)"
+    fi
+
+    for host in $hosts; do
+        if ! rest="$(printf '%s\n' "$rest" | gitssh_strip_host_block - "$host")"; then
+            error "ssh_config konnte nicht gelesen werden: ${config_file}"
+            return 2
+        fi
+    done
+
+    tmp="$(mktemp "${config_file}.XXXXXX" 2>/dev/null)" || tmp=""
+    if [ -z "$tmp" ]; then
+        error "Temporärdatei für die ssh_config konnte nicht angelegt werden."
+        return 2
+    fi
+
+    if ! { printf '%s\n' "$blocks"; printf '%s\n' "$rest"; } > "$tmp"; then
+        rm -f "$tmp"
+        error "ssh_config konnte nicht geschrieben werden: ${config_file}"
+        return 2
+    fi
+
+    if ! cat "$tmp" > "$config_file"; then
+        rm -f "$tmp"
+        error "ssh_config konnte nicht an ${config_file} uebergeben werden."
+        return 2
+    fi
+    rm -f "$tmp"
+
+    gitssh_apply_perms "$target_user" "$config_file" 600
+    success "ssh_config: Blöcke für ${written} Dienst(e) gesetzt (IdentitiesOnly yes)"
+    log_action "GIT_SSH" "ssh_config blocks written for ${written} service(s)"
     return 0
 }
 
@@ -605,6 +747,13 @@ gitssh_ensure_key() {
             info "Sichere den vorhandenen Key..."
             create_backup "$key_file"
             [ -f "${key_file}.pub" ] && create_backup "${key_file}.pub"
+
+            # ssh-keygen fragt bei einer vorhandenen Datei selbst nach
+            # ("Overwrite (y/n)?") - das ist eine zweite, unangekuendigte
+            # Rueckfrage im TUI-Kindprozess (sie liest /dev/tty). Die
+            # Sicherung existiert, also wird die alte Datei entfernt und der
+            # Key ohne weitere Rueckfrage neu erzeugt.
+            run_cmd rm -f "$key_file" "${key_file}.pub"
             generate=1
         else
             info "Vorhandener Key bleibt unverändert: ${key_file}"
@@ -624,7 +773,8 @@ gitssh_ensure_key() {
     run_cmd mkdir -p "$ssh_dir"
     run_cmd chmod 700 "$ssh_dir"
 
-    if ! run_cmd ssh-keygen -t ed25519 -C "$key_comment" -f "$key_file" -N ""; then
+    # -q unterdrueckt den Fortschrittstext von ssh-keygen.
+    if ! run_cmd ssh-keygen -q -t ed25519 -C "$key_comment" -f "$key_file" -N ""; then
         error "SSH-Key konnte nicht erzeugt werden: ${key_file}"
         return 2
     fi
@@ -757,6 +907,47 @@ gitssh_api_endpoint() {
     fi
 }
 
+# Maskiert einen Wert für eine curl-Konfiguration.
+#
+# In einer curl-Konfiguration stehen die Werte in doppelten Anführungszeichen.
+# Ein Backslash oder ein Anführungszeichen darin muss mit einem Backslash
+# maskiert werden, sonst endet der Wert an der falschen Stelle. Zeilenumbrüche
+# gibt es in einer Konfiguration nicht - sie würden sie zerreißen und werden
+# deshalb zu Leerzeichen.
+gitssh_curl_escape() {
+    local value="$1"
+
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//$'\n'/ }"
+
+    printf '%s' "$value"
+}
+
+# Baut eine curl-Konfiguration für einen API-Aufruf.
+#
+# SICHERHEIT: Der Authorization-Header steht in dieser Konfiguration und damit
+# weder in der Kommandozeile (argv - jeder lokale Benutzer kann sie über
+# /proc/<pid>/cmdline auslesen) noch im Logfile. Die Konfiguration wird dem
+# curl-Prozess über stdin ("--config -") übergeben.
+#
+# $1 = Methode, $2 = URL, $3 = Authorization-Header, $4 = optionaler JSON-Body
+gitssh_curl_config() {
+    local method="$1" url="$2" auth="$3" body="${4:-}"
+
+    printf 'silent\n'
+    printf 'show-error\n'
+    printf 'max-time = 30\n'
+    printf 'request = "%s"\n' "$(gitssh_curl_escape "$method")"
+    printf 'url = "%s"\n' "$(gitssh_curl_escape "$url")"
+    printf 'header = "%s"\n' "$(gitssh_curl_escape "$auth")"
+
+    if [ -n "$body" ]; then
+        printf 'header = "Content-Type: application/json"\n'
+        printf 'data = "%s"\n' "$(gitssh_curl_escape "$body")"
+    fi
+}
+
 # Listen-Endpunkt zum Auflisten vorhandener Keys (GET ohne ID)
 gitssh_list_endpoint() {
     local host="$1" base_url="$2"
@@ -804,13 +995,16 @@ gitssh_hint_scope() {
 
 # Registriert den öffentlichen Key per API beim Dienst.
 #
-# WICHTIG: curl wird hier bewusst direkt aufgerufen und NICHT über run_eval.
-# run_eval protokolliert sein Argument im Logfile - ein Token im Argument
-# würde dort im Klartext landen.
+# WICHTIG: Der Token darf weder im Log noch in der Kommandozeile stehen.
+#   * run_eval protokolliert sein Argument im Logfile - deshalb wird der
+#     Aufruf hier direkt ausgeführt und nicht über run_eval.
+#   * Ein Argument im argv steht lesbar in /proc/<pid>/cmdline - deshalb
+#     geht der Authorization-Header über eine curl-Konfiguration auf stdin
+#     ("--config -") und nicht über "-H".
 gitssh_upload_key_via_api() {
     local host="$1" short="$2" base_url="$3"
     local pub_file="$4" comment="$5" token="$6"
-    local endpoint auth payload title code body response_file
+    local endpoint auth payload payload_key title code body response_file
 
     endpoint="$(gitssh_api_endpoint "$host" "$base_url")"
     auth="$(gitssh_auth_header "$host" "$token")"
@@ -832,14 +1026,8 @@ gitssh_upload_key_via_api() {
     fi
 
     response_file=$(mktemp)
-    code=$(curl -sS -o "$response_file" -w '%{http_code}' \
-        -X POST \
-        -H "Accept: application/vnd.github+json" \
-        -H "Content-Type: application/json" \
-        -H "$auth" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        -d "$payload" \
-        "$endpoint" 2>/dev/null)
+    code=$(gitssh_curl_config POST "$endpoint" "$auth" "$payload" \
+        | curl --config - --output "$response_file" --write-out '%{http_code}' 2>/dev/null)
     # curl schreibt bei einem Verbindungsfehler selbst "000" - ein zusaetzliches
     # "|| echo 000" haengte ein zweites an ("000000") und passte in keinen Fall.
     code="${code:-000}"
@@ -924,10 +1112,10 @@ gitssh_find_stale_key_ids() {
     endpoint="$(gitssh_list_endpoint "$host" "$base_url")"
     auth="$(gitssh_auth_header "$host" "$token")"
 
-    listing=$(curl -sS --max-time 30 \
-        -H "Accept: application/vnd.github+json" \
-        -H "$auth" \
-        "$endpoint" 2>/dev/null) || return 1
+    # Der Token geht über die curl-Konfiguration auf stdin - er darf weder im
+    # argv noch im Log stehen.
+    listing=$(gitssh_curl_config GET "$endpoint" "$auth" \
+        | curl --config - 2>/dev/null) || return 1
 
     printf '%s' "$listing" | python3 -c '
 import json, sys
@@ -982,10 +1170,8 @@ gitssh_delete_key() {
         return 0
     fi
 
-    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
-        -X DELETE \
-        -H "$auth" \
-        "${endpoint}/${key_id}" 2>/dev/null)
+    code=$(gitssh_curl_config DELETE "${endpoint}/${key_id}" "$auth" \
+        | curl --config - --output /dev/null --write-out '%{http_code}' 2>/dev/null)
     # Siehe gitssh_upload_key_via_api: curl schreibt "000" selbst, ein
     # zusaetzliches "|| echo 000" ergaebe "000000".
     code="${code:-000}"
@@ -1207,11 +1393,18 @@ module_main() {
     done
 
 # --- GitHub CLI: fertigen Key hochladen ---
-    if [ "$github_authed" = "1" ] && [ -f "${ssh_dir}/id_ed25519_github.pub" ]; then
+    # Der Keyname folgt dem konfigurierten Kurznamen. Vorher war "github"
+    # fest verdrahtet - konfigurierte der Benutzer "github.com|gh|1|...",
+    # erzeugte das Modul "id_ed25519_gh.pub" und der CLI-Upload griff nie.
+    local github_short=""
+    github_short="$(gitssh_service_short "$GITS_GITHUB_HOST")" || github_short=""
+
+    if [ "$github_authed" = "1" ] && [ -n "$github_short" ] \
+        && [ -f "${ssh_dir}/id_ed25519_${github_short}.pub" ]; then
         echo ""
         info "Lade den Key über die GitHub CLI hoch..."
         run_cmd sudo -u "$target_user" gh ssh-key add \
-            "${ssh_dir}/id_ed25519_github.pub" -t "$key_comment"
+            "${ssh_dir}/id_ed25519_${github_short}.pub" -t "$key_comment"
 
         if gitssh_test_connection "$target_user" "$GITS_GITHUB_HOST"; then
             success "✅ SSH-Verbindung zu $GITS_GITHUB_HOST funktioniert!"
@@ -1224,7 +1417,7 @@ module_main() {
     # Ohne Token bleibt der manuelle Weg: der öffentliche Key wird ausgegeben
     # und muss in der Weboberfläche hinterlegt werden.
     echo ""
-    local uploaded=0 manual=0
+    local uploaded=0 manual=0 token_failed=0
     for entry in "${GITS_SERVICES[@]}"; do
         IFS='|' read -r host short own url <<< "$entry"
         [ "$own" = "1" ] || continue
@@ -1254,7 +1447,12 @@ module_main() {
                 # ohne Token bleibt nur der manuelle Weg.
                 skip "Kein API-Token fuer $short - ohne Token ist nur die manuelle Variante moeglich."
                 skip "Bitte den oeffentlichen Key in der Weboberflaeche von $short hinterlegen."
-                return 1
+                # Der Abbruch gilt nur fuer DIESEN Dienst: die uebrigen
+                # Dienste werden weiter bearbeitet. Vorher brach das Modul
+                # komplett ab - der zweite Dienst wurde nie bearbeitet.
+                manual=$((manual + 1))
+                token_failed=1
+                continue
             fi
             manual=$((manual + 1))
             continue
@@ -1298,7 +1496,14 @@ module_main() {
 
     # --- Git-Identität ---
     # Ohne user.name/user.email schlägt "git commit" auf dem Server fehl.
-    gitssh_set_git_identity "$target_user" "$home_dir" "$short_name"
+    gitssh_set_git_identity "$target_user" "$short_name"
+
+    # Ein leerer Token war ein Fehler des Benutzers. Die übrigen Dienste
+    # wurden trotzdem bearbeitet - der Auftrag ist aber für mindestens einen
+    # Dienst unerfüllt. Das Modul meldet das als Skip (Exit 1).
+    if [ "$token_failed" = "1" ]; then
+        error "Für mindestens einen Dienst fehlte der API-Token - die manuelle Registrierung ist noch offen."
+    fi
 
     # --- Zusammenfassung ---
     echo ""
@@ -1321,6 +1526,11 @@ module_main() {
     echo ""
 
     log_action "GIT_SSH" "Setup completed for ${#GITS_SERVICES[@]} service(s): $key_comment"
+
+    # Mindestens ein Dienst blieb ohne API-Registrierung - das Modul ist dann
+    # nicht vollständig abgeschlossen (Skip), aber kein Fehler.
+    [ "$token_failed" = "1" ] && return 1
+
     return 0
 }
 

@@ -15,10 +15,15 @@
 #
 # Dieses Modul:
 #   1. listet alle von Docker veroeffentlichten Ports auf
-#   2. vergleicht sie mit den Ports, die die Firewall freigibt
+#   2. vergleicht sie mit den Ports, die die Firewall WIRKLICH freigibt
 #   3. meldet Abweichungen
 #   4. setzt auf Wunsch Regeln in die DOCKER-USER-Kette, die genau diese
 #      Abweichungen blockieren (nur beim iptables-Backend sinnvoll)
+#
+# Wichtig: Der Vergleich arbeitet mit "port/proto" in EINER Schreibweise.
+# Die Firewall normalisiert "8080" zu "8080/tcp" - ein Vergleich, der die
+# Protokollangabe offen laesst, haelt ein erlaubtes "53/tcp" fuer eine
+# Abdeckung von "53/udp".
 #
 # Config:
 #   FIREWALL_DOCKER_AUDIT   - Pruefung durchfuehren (Default true). Auf false
@@ -44,7 +49,6 @@ MODULE_TAGS=("sicherheit" "docker" "firewall")
 
 # Zustand der Docker-Ermittlung:
 #   ok          - der Docker-Daemon hat geantwortet
-#   no-docker   - Docker ist nicht installiert
 #   daemon-down - Docker ist installiert, der Daemon antwortet nicht
 #
 # Wichtig: ohne diese Information waere ein gestoppter Daemon nicht von
@@ -56,6 +60,32 @@ DOCKER_PORT_STATE="ok"
 # Format: "hostport/proto=containerport", kommagetrennt.
 DOCKER_CPORT_MAP=""
 
+# Normalisiert einen Port-Eintrag auf "port/proto".
+#
+# Ohne Protokollangabe wird tcp angenommen - genau so, wie die Firewall die
+# Angabe spaeter selbst normalisiert ("8080" wird zu "8080/tcp").
+dockerfw_normalize_entry() {
+    local entry="$1"
+
+    entry="$(echo "$entry" | xargs)"
+    [ -z "$entry" ] && return 1
+
+    case "$entry" in
+        */*) ;;
+        *) entry="${entry}/tcp" ;;
+    esac
+
+    printf '%s' "$entry"
+}
+
+# iptables erwartet einen Bereich als "8000:8010" - Docker liefert ihn als
+# "8000-8010". Ohne diese Umwandlung ist die Regel ungueltig und der
+# Portbereich bleibt offen.
+dockerfw_iptables_dport() {
+    local port="$1"
+    printf '%s' "${port/-/:}"
+}
+
 # Ermittelt die von Docker veroeffentlichten Ports.
 #
 # Entscheidend ist, AUF WELCHER Adresse ein Port veroeffentlicht wird:
@@ -66,21 +96,23 @@ DOCKER_CPORT_MAP=""
 #                                        Internet NICHT erreichbar
 #
 # "docker ps" zeigt die Zuordnung als
-#   "0.0.0.0:8000->8000/tcp, :::8000->8000/tcp"     (offen)
+#   "0.0.0.0:8120->8120/tcp, :::8120->8120/tcp"     (offen)
 #   "10.0.0.1:8000->8000/tcp"                       (nur NetBird)
 #
-# Fueber die Firewall zaehlt der HOST-Port - das ist der Port, den jemand
+# Ueber die Firewall zaehlt der HOST-Port - das ist der Port, den jemand
 # von aussen anfragen kann. Fuer die DOCKER-USER-Regel wird der
 # CONTAINER-Port gebraucht: dort ist das Paket bereits per DNAT auf den
 # Container-Port umgeschrieben.
 #
 # Rueckgabe: vier Zeilen - Zustand, offene Ports, an eine Adresse gebundene
 # Ports und die Zuordnung Host-Port -> Container-Port.
+#
+# Der Aufrufer prueft selbst, ob Docker vorhanden ist - deshalb gibt es hier
+# keinen "no-docker"-Zustand mehr.
 docker_published_ports() {
     local line exposed="" bound="" cport_map="" mapping rest target
     local proto container_port host_ip host_port
 
-    command -v docker >/dev/null 2>&1 || { echo "no-docker"; return 0; }
     docker info >/dev/null 2>&1 || { echo "daemon-down"; return 0; }
 
     while IFS= read -r line; do
@@ -161,7 +193,7 @@ docker_collect_ports() {
 # Ermittelt den Container-Port zu einem Host-Port.
 #
 # In der DOCKER-USER-Kette ist das Paket bereits per DNAT auf den
-# Container-Port umgeschrieben - eine Regel auf den Host-Port wuerde dort
+# Container-Port umgeschrieben - eine Regel auf dem Host-Port wuerde dort
 # nichts treffen.
 docker_container_port() {
     local host_port="$1" proto="$2" entry
@@ -179,8 +211,11 @@ docker_container_port() {
 }
 
 # Ports, die laut Firewall-Konfiguration offen sein sollen.
+#
+# Das ist die ABSICHT aus der Config - der tatsaechliche Firewall-Zustand
+# steht in dockerfw_actual_allowed_ports().
 fw_allowed_ports() {
-    local allowed=""
+    local allowed="" entry
 
     if config_bool FIREWALL_OPEN_WEB_PORTS; then
         allowed="${allowed}80/tcp,443/tcp"
@@ -196,16 +231,103 @@ fw_allowed_ports() {
     for entry in ${FIREWALL_EXTRA_PORTS//,/ }; do
         entry="$(echo "$entry" | xargs)"
         [ -z "$entry" ] && continue
+        entry="$(dockerfw_normalize_entry "$entry")" || continue
         allowed="${allowed}${allowed:+,}${entry}"
     done
 
     echo "$allowed"
 }
 
-# Prüft, ob das iptables-Backend verwendet wird. Beim nftables-Backend
+# Die Ports, die die Firewall WIRKLICH freigibt.
+#
+# Der Audit darf nicht die Absicht aus der Config messen, sondern den
+# Firewall-Zustand: ein manuell geoeffneter Port ist genauso offen wie ein
+# geplanter - und ein geplanter Port, den die Firewall nie bekommen hat,
+# ist zu.
+#
+# Rückgabe: 0 = Liste (darf leer sein), 1 = nicht messbar
+dockerfw_actual_allowed_ports() {
+    local status=""
+
+    [ "$FIREWALL_CMD" = "ufw" ] || return 1
+    command -v ufw >/dev/null 2>&1 || return 1
+
+    status="$(ufw status 2>/dev/null)" || return 1
+    [ -n "$status" ] || return 1
+
+    # "22/tcp   ALLOW   IN   Anywhere"
+    printf '%s\n' "$status" \
+        | awk '$2 == "ALLOW" && $1 ~ /^[0-9]+\/(tcp|udp)$/ {print $1}'
+
+    return 0
+}
+
+# Gibt es bereits eine DOCKER-USER-Regel fuer Port/Protokoll?
+#
+# Die Pruefung muss das Interface einbeziehen: eine Regel auf einem fremden
+# Interface deckt den gewuenschten Fall nicht ab - ohne diese Pruefung
+# entsteht die benoetigte Regel nie.
+# Eine Regel OHNE Interface gilt fuer alle Interfaces und deckt damit ab.
+#
+# Rueckgabe: 0 = vorhanden, 1 = nicht vorhanden, 2 = nicht pruefbar
+dockerfw_user_rule_exists() {
+    local port="$1" proto="$2" ext_if dport rules
+
+    command -v iptables >/dev/null 2>&1 || return 2
+
+    rules="$(iptables -S DOCKER-USER 2>/dev/null)" || return 1
+    [ -n "$rules" ] || return 1
+
+    ext_if="$(docker_ext_interface || true)"
+    dport="$(dockerfw_iptables_dport "$port")"
+
+    printf '%s\n' "$rules" | awk -v want_dport="$dport" -v want_proto="$proto" \
+        -v want_if="$ext_if" '
+        {
+            dport = ""; proto = ""; iface = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "--dport" && (i + 1) <= NF) dport = $(i + 1)
+                if ($i == "-p" && (i + 1) <= NF) proto = $(i + 1)
+                if ($i == "-i" && (i + 1) <= NF) iface = $(i + 1)
+            }
+            if (dport != want_dport) next
+            if (proto != "" && proto != want_proto) next
+            if (iface == "") { found = 1; next }
+            if (want_if != "" && iface == want_if) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+# Prueft, ob das iptables-Backend verwendet wird. Beim nftables-Backend
 # existiert DOCKER-USER nicht und die Kette waere ohne Wirkung.
+#
+# Das Feld .FirewallBackend gibt es erst ab API v1.49 (Docker 28.1). Auf
+# aelteren Daemons liefert das Template nichts - der Vergleich darf dann
+# nicht einfach "nicht iptables" ergeben. Deshalb wird zusaetzlich auf die
+# tatsaechlichen Chains geschaut.
 docker_uses_iptables_backend() {
-    docker info --format '{{.FirewallBackend}}' 2>/dev/null | grep -qiE 'iptables'
+    local backend=""
+
+    backend="$(docker info --format '{{.FirewallBackend.Driver}}' 2>/dev/null || true)"
+
+    if [ -z "$backend" ]; then
+        # Aeltere Daemons: .FirewallBackend liefert die Struktur als Text.
+        backend="$(docker info --format '{{.FirewallBackend}}' 2>/dev/null || true)"
+        backend="$(printf '%s' "$backend" | grep -oE 'Driver[[:space:]]+[a-z]+' | awk '{print $2}')"
+    fi
+
+    case "$backend" in
+        iptables*) return 0 ;;
+        nftables*) return 1 ;;
+    esac
+
+    # Kein Feld vorhanden (alter Daemon): die Chains entscheiden.
+    if command -v iptables >/dev/null 2>&1 && iptables -S 2>/dev/null | grep -q 'DOCKER-USER'; then
+        return 0
+    fi
+
+    return 1
 }
 
 # Ermittelt das externe Interface des Hosts aus der Default-Route.
@@ -247,15 +369,16 @@ docker_ext_interface() {
 # bereits per DNAT auf den Container-Port umgeschrieben.
 docker_user_drop() {
     local port="$1" proto="$2"
-    local ext_if rule
+    local ext_if rule dport
     ext_if="$(docker_ext_interface)"
+    dport="$(dockerfw_iptables_dport "$port")"
 
     if [ -n "$ext_if" ]; then
-        rule="iptables -I DOCKER-USER -i ${ext_if} -p ${proto} --dport ${port} -j DROP"
+        rule="iptables -I DOCKER-USER -i ${ext_if} -p ${proto} --dport ${dport} -j DROP"
     else
         # Ohne Interface gilt die Regel auf allen - das ist der Notfall,
         # wenn das externe Interface nicht ermittelbar ist.
-        rule="iptables -I DOCKER-USER -p ${proto} --dport ${port} -j DROP"
+        rule="iptables -I DOCKER-USER -p ${proto} --dport ${dport} -j DROP"
         warning "Externes Interface nicht ermittelbar - die DOCKER-USER-Regel gilt fuer alle Interfaces."
     fi
 
@@ -264,8 +387,9 @@ docker_user_drop() {
         run_eval "iptables -A FORWARD -j DOCKER-USER"
     fi
 
-    # Doppelte Regeln vermeiden
-    if iptables -S DOCKER-USER 2>/dev/null | grep -q -- "--dport ${port}.*-j DROP"; then
+    # Doppelte Regeln vermeiden - die Pruefung muss Interface und Protokoll
+    # einbeziehen, sonst bleibt die benoetigte Regel dauerhaft weg.
+    if dockerfw_user_rule_exists "$port" "$proto"; then
         debug "DOCKER-USER-Regel für ${port}/${proto} existiert bereits."
         return 0
     fi
@@ -274,8 +398,84 @@ docker_user_drop() {
     run_eval "$rule"
 }
 
+# Die von Docker veroeffentlichten Ports, die NICHT abgedeckt sind.
+#
+# Abgedeckt heisst einer von drei Dingen:
+#   * die Firewall gibt den Port frei (tatsaechlicher Zustand aus ufw)
+#   * der Port steht in FIREWALL_DOCKER_PORTS (bewusst offen)
+#   * eine DOCKER-USER-Regel blockiert ihn
+#
+# Gemessen wird der Firewall-Zustand, NICHT die Absicht aus der Config: ein
+# manuell geoeffneter Port ist genauso offen wie ein geplanter - und ein
+# geplanter Port, den die Firewall nie bekommen hat, ist nicht offen.
+# Ist der Firewall-Zustand nicht messbar (kein ufw, firewalld), wird auf den
+# Plan aus der Config zurueckgefallen - mehr ist dann nicht feststellbar.
+#
+# Beide Auswertungen (module_main und module_audit) benutzen diese Funktion -
+# sonst messen sie zwei verschiedene Dinge.
+#
+# Rueckgabe: eine Zeile je nicht abgedecktem Port ("port/proto").
+dockerfw_uncovered_ports() {
+    local published="$1"
+    local allowed actual extra
+    local entry port proto a found cport measurable=1
+
+    [ -n "$published" ] || return 0
+
+    allowed="$(fw_allowed_ports)"
+    extra="$(config_get FIREWALL_DOCKER_PORTS "")"
+
+    actual="$(dockerfw_actual_allowed_ports)" || measurable=0
+
+    for entry in ${published//,/ }; do
+        entry="$(echo "$entry" | xargs)"
+        [ -z "$entry" ] && continue
+        port="${entry%%/*}"
+        proto="${entry##*/}"
+        found=0
+
+        if [ "$measurable" = "1" ]; then
+            # Der tatsaechliche Firewall-Zustand
+            for a in ${actual//,/ }; do
+                a="$(echo "$a" | xargs)"
+                [ -z "$a" ] && continue
+                [ "$a" = "${port}/${proto}" ] && { found=1; break; }
+            done
+        else
+            # Der Plan aus der Config - der Firewall-Zustand ist nicht lesbar
+            for a in ${allowed//,/ }; do
+                a="$(echo "$a" | xargs)"
+                [ -z "$a" ] && continue
+                [ "$a" = "${port}/${proto}" ] && { found=1; break; }
+            done
+        fi
+
+        # Ausnahmen aus FIREWALL_DOCKER_PORTS
+        if [ "$found" -eq 0 ]; then
+            for a in ${extra//,/ }; do
+                a="$(echo "$a" | xargs)"
+                [ -z "$a" ] && continue
+                a="$(dockerfw_normalize_entry "$a")" || continue
+                [ "${a%%/*}" = "$port" ] && { found=1; break; }
+            done
+        fi
+
+        # Durch eine DOCKER-USER-Regel blockiert?
+        if [ "$found" -eq 0 ]; then
+            cport="$(docker_container_port "$port" "$proto")"
+            if dockerfw_user_rule_exists "$cport" "$proto"; then
+                found=1
+            fi
+        fi
+
+        [ "$found" -eq 0 ] && echo "$entry"
+    done
+
+    return 0
+}
+
 module_main() {
-    local published allowed extra entry port proto cport
+    local published entry port proto cport
     local -a unexpected=()
 
     if ! command -v docker >/dev/null 2>&1; then
@@ -306,9 +506,6 @@ module_main() {
         return 0
     fi
 
-    allowed="$(fw_allowed_ports)"
-    extra="$(config_get FIREWALL_DOCKER_PORTS "")"
-
     if [ -n "$published" ]; then
         info "Von Docker auf ALLEN Adressen veroeffentlicht (aus dem Internet erreichbar):"
         for entry in ${published//,/ }; do
@@ -324,32 +521,11 @@ module_main() {
     echo ""
 
     # Welche veroeffentlichten Ports sind nicht durch die Firewall gedeckt?
-    for entry in ${published//,/ }; do
-        port="${entry%%/*}"
-        proto="${entry##*/}"
-        local found=0
-        local a
-        for a in ${allowed//,/ }; do
-            a="$(echo "$a" | xargs)"
-            [ -z "$a" ] && continue
-            if [ "${a%%/*}" = "$port" ] && { [ "${a##*/}" = "$proto" ] || [ "${a##*/}" = "tcp" ]; }; then
-                found=1
-                break
-            fi
-        done
-        # Ausnahmen aus FIREWALL_DOCKER_PORTS
-        if [ $found -eq 0 ]; then
-            for a in ${extra//,/ }; do
-                a="$(echo "$a" | xargs)"
-                [ -z "$a" ] && continue
-                if [ "${a%%/*}" = "$port" ]; then
-                    found=1
-                    break
-                fi
-            done
-        fi
-        [ $found -eq 0 ] && unexpected+=("$entry")
-    done
+    # Der Vergleich ist exakt: "53/tcp" deckt "53/udp" NICHT ab.
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        unexpected+=("$entry")
+    done < <(dockerfw_uncovered_ports "$published")
 
     if [ ${#unexpected[@]} -eq 0 ]; then
         success "Alle Docker-Ports sind durch die Firewall abgedeckt."
@@ -372,7 +548,7 @@ module_main() {
     fi
 
     if ! docker_uses_iptables_backend; then
-        error "Docker laeuft mit dem nftables-Backend - DOCKER-USER hat dort keine Wirkung."
+        error "Docker laeuft nicht mit dem iptables-Backend - DOCKER-USER hat dort keine Wirkung."
         warning "Bitte die Empfehlung aus der Docker-Doku beachten (nftables-Tabelle mit eigener forward-Kette)."
         return 2
     fi
@@ -427,8 +603,15 @@ module_status() {
     fi
 }
 
+# Ziel: kein von Docker veroeffentlichter Port ist ungeschuetzt - er ist
+# entweder von der Firewall freigegeben oder durch eine DOCKER-USER-Regel
+# blockiert.
+#
+# Der Audit misst den TATSAECHLICHEN Firewall-Zustand (ufw status) und die
+# DOCKER-USER-Ketten - nicht die Absicht aus der Config. Sonst waere
+# module_main und module_audit zwei verschiedene Messungen.
 module_audit() {
-    local count exposed bound
+    local count exposed uncovered entry
 
     # Ohne angeforderte Pruefung gibt es keinen Zielzustand und damit auch
     # keine Abweichung.
@@ -444,7 +627,6 @@ module_audit() {
 
     docker_collect_ports
     exposed="$DOCKER_EXPOSED_PORTS"
-    bound="$DOCKER_BOUND_PORTS"
 
     # Der Zustand ist unbekannt - das ist keine Abweichung, aber auch kein
     # "ok".
@@ -453,7 +635,7 @@ module_audit() {
         return 0
     fi
 
-    if [ -z "$exposed" ] && [ -z "$bound" ]; then
+    if [ -z "$exposed" ] && [ -z "$DOCKER_BOUND_PORTS" ]; then
         echo "ok|keine Docker-Ports veroeffentlicht"
         return 0
     fi
@@ -463,7 +645,21 @@ module_audit() {
         return 0
     fi
 
-    count=$(echo "$exposed" | tr ',' '\n' | grep -c .)
-    echo "abweichung|${count} Ports auf allen Adressen offen|DOCKER-USER-Regeln noetig, sonst umgehen sie die Firewall"
+    # Ohne messbaren Firewall-Zustand kann der Audit nichts beurteilen.
+    if ! dockerfw_actual_allowed_ports >/dev/null; then
+        echo "info|Docker-Ports ohne Firewall-Abdeckung|der Firewall-Zustand ist nicht messbar"
+        return 0
+    fi
+
+    uncovered="$(dockerfw_uncovered_ports "$exposed")"
+
+    if [ -z "$uncovered" ]; then
+        echo "ok|alle Docker-Ports sind freigegeben oder per DOCKER-USER blockiert"
+        return 0
+    fi
+
+    count=$(printf '%s\n' "$uncovered" | grep -c .)
+    detail="$(printf '%s\n' "$uncovered" | paste -sd, -)"
+    echo "abweichung|${count} Docker-Ports sind ungeschuetzt (${detail})|DOCKER-USER-Regeln noetig, sonst umgehen sie die Firewall"
     return 0
 }

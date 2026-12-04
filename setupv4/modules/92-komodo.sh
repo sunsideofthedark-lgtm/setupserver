@@ -23,6 +23,12 @@
 #   INSTALL_KOMODO   - Periphery einrichten (Default false)
 #   KOMODO_ENDPOINT  - Core-Adresse, z. B. komodo.example.com oder 192.168.1.100:9120
 #   KOMODO_PASSKEY   - Onboarding Key; besser über Umgebung oder --set setzen
+#   KOMODO_CORE_PUBLIC_KEY - oeffentlicher Schluessel der Core-Instanz. Ist er
+#                            gesetzt, wird er nach <root_dir>/keys/core.pub
+#                            geschrieben und der Agent prueft damit die
+#                            Core-Instanz. Ohne ihn bleibt die Compose-Datei
+#                            vollstaendig, der Agent prueft die Core-Instanz
+#                            aber nicht.
 #
 # Das Modul läuft, wenn INSTALL_KOMODO gesetzt ist ODER wenn es vom Benutzer
 # gesondert benannt wurde (--modules oder eine Nummer in der interaktiven
@@ -48,6 +54,48 @@ MODULE_SWITCH="INSTALL_KOMODO"
 
 KOMODO_DEFAULT_ROOT_DIR="/opt/komodo"
 KOMODO_DEFAULT_ENDPOINT="komodo.example.com"
+
+# Legt den oeffentlichen Schluessel der Core-Instanz ab.
+#
+# Wichtig: Der Agent liest den Schluessel aus /config/keys/core.pub. Das
+# Volume war bisher leer - der Agent konnte den Core-Schluessel also nicht
+# pruefen. Der Schluessel kommt aus der Core-Instanz (Core-UI) und wird
+# hier in <root_dir>/keys/core.pub geschrieben und in den Container
+# eingebunden.
+#
+# $1 = Root-Verzeichnis, $2 = Schluessel (leer = kein Schluessel)
+#
+# Rueckgabe: 0 = Schluessel liegt bereit (oder es ist keiner konfiguriert),
+#            1 = Fehler beim Schreiben
+komodo_write_core_key() {
+    local root_dir="$1" core_key="$2"
+    local keys_dir="$root_dir/keys"
+    local key_file="$keys_dir/core.pub"
+
+    [ -n "$core_key" ] || return 0
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${C_MAGENTA}[DRY-RUN] würde ${key_file} schreiben${C_RESET}" >&2
+        return 0
+    fi
+
+    if ! run_cmd mkdir -p "$keys_dir"; then
+        error "Verzeichnis ${keys_dir} konnte nicht angelegt werden."
+        return 1
+    fi
+
+    if ! printf '%s\n' "$core_key" > "$key_file"; then
+        error "Der Core-Public-Key konnte nicht nach ${key_file} geschrieben werden."
+        return 1
+    fi
+
+    # Der Schluessel ist oeffentlich - 644 reicht und muss fuer den
+    # Container lesbar sein.
+    run_cmd chmod 644 "$key_file"
+
+    debug "Core-Public-Key geschrieben: $key_file"
+    return 0
+}
 
 # Ermittelt die IP, an die Port 8120 gebunden wird. Ohne NetBird wird 0.0.0.0
 # verwendet - dann hört der Agent auf allen Interfaces.
@@ -174,6 +222,27 @@ module_main() {
     info "Erstelle Komodo Verzeichnis: $root_dir"
     run_cmd mkdir -p "$root_dir"
 
+    # --- Core-Public-Key ---
+    # Der Schluessel wird nach <root_dir>/keys/core.pub geschrieben und in
+    # den Container eingebunden. Ist keiner konfiguriert, bleibt die
+    # Compose-Datei vollstaendig - der Agent prueft die Core-Instanz dann
+    # aber nicht.
+    local core_key="${KOMODO_CORE_PUBLIC_KEY:-}"
+    local keys_dir="$root_dir/keys"
+    local core_key_env="" keys_volume=""
+
+    if [ -n "$core_key" ]; then
+        if ! komodo_write_core_key "$root_dir" "$core_key"; then
+            error "Der Core-Public-Key konnte nicht abgelegt werden - Komodo wird nicht eingerichtet."
+            return 2
+        fi
+        core_key_env="      PERIPHERY_CORE_PUBLIC_KEYS: file:/config/keys/core.pub"
+        keys_volume="      - ${keys_dir}:/config/keys"
+    else
+        warning "KOMODO_CORE_PUBLIC_KEY ist nicht gesetzt - der Agent prüft die Core-Instanz nicht."
+        warning "Der öffentliche Schlüssel der Core-Instanz steht in der Core-UI."
+    fi
+
     # --- Docker Compose Datei (v2 Format) ---
     # Der Key bleibt hier als Platzhalter stehen. Eingesetzt wird er erst beim
     # echten Schreiben - so landet er weder in der Dry-Run-Ausgabe noch in
@@ -195,21 +264,18 @@ services:
       PERIPHERY_CORE_ADDRESS: $core_address
       PERIPHERY_CONNECT_AS: $server_name
       PERIPHERY_ONBOARDING_KEY: __KOMODO_PASSKEY__
-      PERIPHERY_CORE_PUBLIC_KEYS: file:/config/keys/core.pub
+${core_key_env}
       PERIPHERY_ROOT_DIRECTORY: $root_dir
       PERIPHERY_DISABLE_TERMINALS: false
       PERIPHERY_DISABLE_CONTAINER_EXEC: false
       PERIPHERY_INCLUDE_DISK_MOUNTS: /etc/hostname
     volumes:
-      - keys:/config/keys
+${keys_volume}
       - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/proc
       - $root_dir:$root_dir
     ports:
       - $bind_ip:8120:8120
-
-volumes:
-  keys:
 EOF
 )
     compose_file="$root_dir/compose.yml"
@@ -300,6 +366,8 @@ module_status() {
 # die Tabelle zerreissen.
 module_audit() {
     local compose_file="${KOMODO_DEFAULT_ROOT_DIR}/compose.yml"
+    local core_key="${KOMODO_CORE_PUBLIC_KEY:-}"
+    local key_file="${KOMODO_DEFAULT_ROOT_DIR}/keys/core.pub"
 
     if ! module_switch_enabled INSTALL_KOMODO; then
         echo "info|Komodo Periphery nicht angefordert|INSTALL_KOMODO ist nicht gesetzt"
@@ -308,6 +376,13 @@ module_audit() {
 
     if ! command -v docker >/dev/null 2>&1; then
         echo "info|Komodo nicht bewertbar|Docker ist nicht installiert - ohne Docker laeuft kein Periphery-Agent"
+        return 0
+    fi
+
+    # Ist ein Core-Schluessel konfiguriert, muss er auch liegen - sonst
+    # prueft der Agent die Core-Instanz nicht.
+    if [ -n "$core_key" ] && [ ! -f "$key_file" ]; then
+        echo "abweichung|Container komodo-periphery laeuft, der Core-Public-Key fehlt|${key_file} fehlt"
         return 0
     fi
 

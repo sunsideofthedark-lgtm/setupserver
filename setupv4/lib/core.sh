@@ -64,7 +64,7 @@ setup_logging() {
         fi
         echo "Modules: ${SELECTED_MODULES[*]:-n/a}"
         echo "==================================================="
-    } >> "$LOGFILE" 2>/dev/null || true
+    } 2>/dev/null >> "$LOGFILE" || true
 }
 
 init_logging() {
@@ -74,7 +74,15 @@ init_logging() {
 log_action() {
     local level="$1"
     local message="$2"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $message" >> "$LOGFILE" 2>/dev/null || true
+
+    # Ohne Logfile gibt es nichts zu protokollieren.
+    #
+    # Wichtig: die Umleitungen werden von links nach rechts abgearbeitet.
+    # ">> "$LOGFILE" 2>/dev/null" schreibt deshalb bei fehlender Datei erst
+    # die Shell-Fehlermeldung nach stderr - die zweite Umleitung greift erst
+    # danach. Mit "2>/dev/null >> ..." landet die Meldung im Nirwana.
+    [ -n "${LOGFILE:-}" ] || return 0
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $message" 2>/dev/null >> "$LOGFILE" || true
 }
 
 debug() {
@@ -82,7 +90,8 @@ debug() {
     if [ "$DEBUG" = "1" ]; then
         echo -e "${C_MAGENTA}$message${C_RESET}" >&2
     fi
-    echo "$message" >> "$LOGFILE" 2>/dev/null || true
+    [ -n "${LOGFILE:-}" ] || return 0
+    echo "$message" 2>/dev/null >> "$LOGFILE" || true
 }
 
 # Alle Ausgabe-Funktionen schreiben nach stderr.
@@ -143,6 +152,11 @@ error_with_debug() {
 
 # Ja/Nein-Abfrage mit Vorgabe. Verwendet stderr, damit die Ausgabe auch bei
 # umgeleiteter stdout-Umgebung sichtbar bleibt.
+#
+# EOF (Ctrl-D) oder ein geschlossenes stdin ist KEINE Antwort: die Vorgabe
+# darf in dem Fall nicht greifen. Sonst beantwortet ein Lauf aus Cron, einer
+# Pipeline oder "</dev/null" die Sicherheitsfragen automatisch mit "Ja" -
+# bis hin zum Neustart des Servers.
 ask_yes_no() {
     local prompt="$1"
     local default_answer="$2"   # "y" oder "n"
@@ -160,7 +174,16 @@ ask_yes_no() {
             n) echo -e "${C_CYAN}${prompt} [j/N]: ${C_RESET}" >&2 ;;
             *) echo -e "${C_CYAN}${prompt} [j/n]: ${C_RESET}" >&2 ;;
         esac
-        read -r answer || answer=""
+        if ! read -r answer; then
+            # "read" meldet EOF mit einem Status ungleich 0. Eine Eingabe ohne
+            # abschliessenden Zeilenumbruch ist aber eine gueltige Antwort -
+            # entscheidend ist deshalb der Inhalt, nicht der Status.
+            if [ -z "$answer" ]; then
+                echo "" >&2
+                error "Keine Eingabe mehr verfügbar (EOF) - Abfrage abgebrochen."
+                return 1
+            fi
+        fi
         answer="${answer:-$default_answer}"
         case $answer in
             [Yy]*|[Jj]*) return 0 ;;
@@ -221,11 +244,33 @@ ask_value() {
 # $3 = "optional" - dann ist eine leere Eingabe erlaubt: Enter ueberspringt
 #      die Abfrage und der Aufrufer bekommt einen leeren Wert. Ohne diesen
 #      Parameter wird bei leerer Eingabe nachgefragt.
+#
+# Im nicht-interaktiven Modus wird nicht gelesen: dort muss der Wert aus der
+# Umgebung oder aus --set kommen. Sonst wuerde eine Pipe stillschweigend
+# verbraucht - der Wert waere danach weg und trotzdem gesetzt.
 ask_secret() {
     local prompt="$1"
     local varname="$2"
     local optional="${3:-}"
     local input="" confirm_input=""
+
+    # Nicht-interaktiver Modus: der Wert muss bereits vorliegen.
+    if [ "$NON_INTERACTIVE" = "1" ]; then
+        if [ -n "${!varname:-}" ]; then
+            debug "ask_secret (nicht-interaktiv): ${varname} aus der Umgebung uebernommen"
+            return 0
+        fi
+        if [ "$optional" = "optional" ]; then
+            # Ein optionales Secret darf fehlen - der Wert bleibt leer.
+            printf -v "$varname" '%s' ""
+            debug "Optionales Secret '${varname}' ist im nicht-interaktiven Modus nicht gesetzt."
+            return 0
+        fi
+        error "Kein Wert für '${varname}' - im nicht-interaktiven Modus nicht abfragbar."
+        echo "        Wert über die Umgebung setzen: ${varname}=... (sudo -E)" >&2
+        echo "        oder über die Kommandozeile: --set ${varname}=..." >&2
+        return 1
+    fi
 
     while true; do
         echo -e "${C_CYAN}${prompt}: ${C_RESET}" >&2
@@ -269,10 +314,16 @@ ask_secret() {
 }
 
 # --- Secrets ---
+# Maskiert ein Secret für die Ausgabe.
+#
+# Ab 17 Zeichen werden die ersten und die letzten vier Zeichen gezeigt.
+# Kuerzere Secrets werden vollstaendig verdeckt: bei zehn Zeichen waeren
+# vier plus vier Zeichen 80 % des Geheimnisses - das ist keine Maskierung
+# mehr, sondern eine Andeutung.
 mask_secret() {
     local secret="$1"
     local len=${#secret}
-    if [ $len -le 8 ]; then
+    if [ "$len" -lt 17 ]; then
         echo "****"
     else
         echo "${secret:0:4}****${secret: -4}"

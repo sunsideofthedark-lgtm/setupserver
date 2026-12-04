@@ -55,8 +55,19 @@ ssh_config_file() {
 
 # Aktuell konfigurierter SSH-Port (22 ist der Default, wenn nichts gesetzt ist)
 ssh_current_port() {
-    local config port
+    local config port eff
     config="$(ssh_config_file)"
+
+    # Die effektive Konfiguration ist die Wahrheit - sie berücksichtigt
+    # eingebundene Dateien und Match-Blöcke.
+    if ssh_read_effective_config "$config"; then
+        eff="$(ssh_effective_value port)"
+        if [ -n "$eff" ]; then
+            echo "$eff"
+            return 0
+        fi
+    fi
+
     port=$(grep -E "^Port\s+" "$config" 2>/dev/null | awk '{print $2}' | tail -n1)
     echo "${port:-22}"
 }
@@ -140,31 +151,179 @@ ssh_choose_port() {
     done
 }
 
-# Hängt einen Block an die sshd_config an (im Dry-Run nur anzeigen)
-ssh_append_lines() {
+# Marker für den von diesem Modul verwalteten Block in der sshd_config.
+# Der Block wird bei jedem Lauf ERSETZT statt angehängt - vorher wuchs die
+# Datei bei jedem Lauf (empirisch: 3 Zeilen Start, 9 Zeilen nach 3 Läufen).
+SSH_BLOCK_BEGIN="# --- BEGIN setupv4 SSH-Härtung (wird bei jedem Lauf ersetzt) ---"
+SSH_BLOCK_END="# --- END setupv4 SSH-Härtung ---"
+
+# Schreibt den verwalteten Block in die sshd_config.
+#
+# Der Block steht VOR der ersten aktiven Zeile: bei sshd gilt "first
+# obtained value wins", nur so schlägt er auch die eingebundenen Dateien
+# (/etc/ssh/sshd_config.d/*.conf), die sonst zuerst ausgewertet würden.
+#
+# Rückgabe: 0 = Block geschrieben
+#            1 = Fehler
+ssh_write_managed_block() {
     local config="$1"
     shift
-    local line
+    local tmp
 
-    if [ "$DRY_RUN" = "1" ]; then
-        echo -e "${C_MAGENTA}[DRY-RUN] würde an ${config} anfügen:${C_RESET}" >&2
-        for line in "$@"; do
-            echo "     $line" >&2
-        done
-        return 0
+    if [ "$#" -eq 0 ]; then
+        error "Kein Inhalt für den verwalteten SSH-Block."
+        return 1
     fi
 
-    {
-        echo ""
-        for line in "$@"; do
-            echo "$line"
-        done
-    } >> "$config"
+    tmp="$(mktemp)" || {
+        error "Temporäre Datei konnte nicht angelegt werden."
+        return 1
+    }
+
+    BLOCK_BEGIN="$SSH_BLOCK_BEGIN" \
+    BLOCK_END="$SSH_BLOCK_END" \
+    BLOCK_CONTENT="$(printf '%s\n' "$@")" \
+    awk '
+        BEGIN {
+            bb=ENVIRON["BLOCK_BEGIN"]; be=ENVIRON["BLOCK_END"]
+            n=split(ENVIRON["BLOCK_CONTENT"], lines, "\n")
+            skip=0; inserted=0
+        }
+        $0 == bb { skip=1; next }
+        $0 == be { skip=0; next }
+        !skip {
+            if (inserted == 0 && $0 !~ /^[[:space:]]*#/ && $0 !~ /^[[:space:]]*$/) {
+                print bb
+                for (i = 1; i <= n; i++) print lines[i]
+                print be
+                print ""
+                inserted=1
+            }
+            print
+        }
+        END {
+            if (inserted == 0) {
+                print bb
+                for (i = 1; i <= n; i++) print lines[i]
+                print be
+            }
+        }
+    ' "$config" > "$tmp" 2>/dev/null || {
+        rm -f "$tmp"
+        error "Verwalteter SSH-Block konnte nicht erzeugt werden."
+        return 1
+    }
+
+    if ! cat "$tmp" > "$config"; then
+        rm -f "$tmp"
+        error "SSH-Konfiguration konnte nicht geschrieben werden: $config"
+        return 1
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+# Liest die effektive Konfiguration von sshd.
+#
+# "sshd -T" liefert die Konfiguration so, wie der Dienst sie tatsächlich
+# auswertet - inklusive "Match"-Blöcken und eingebundener Dateien. Ein
+# Regex auf die Datei sieht dagegen nur das, was dort wörtlich steht, und
+# meldet "ok", obwohl ein Match-Block die globale Direktive überschreibt.
+#
+# Rückgabe: 0 = effektive Konfiguration gelesen
+#            1 = nicht auswertbar
+SSH_EFFECTIVE=""
+SSH_EFFECTIVE_READY=0
+
+ssh_read_effective_config() {
+    local config="$1"
+
+    SSH_EFFECTIVE=""
+    SSH_EFFECTIVE_READY=0
+
+    if ! command -v sshd >/dev/null 2>&1; then
+        return 1
+    fi
+
+    SSH_EFFECTIVE="$(sshd -T -f "$config" 2>/dev/null)" || SSH_EFFECTIVE=""
+    if [ -z "$SSH_EFFECTIVE" ]; then
+        return 1
+    fi
+
+    SSH_EFFECTIVE_READY=1
+    return 0
+}
+
+# Effektiver Wert einer Direktive (leer, wenn nicht gesetzt)
+ssh_effective_value() {
+    local key="$1"
+
+    [ "$SSH_EFFECTIVE_READY" = "1" ] || return 1
+    printf '%s\n' "$SSH_EFFECTIVE" \
+        | awk -v k="$key" 'tolower($1) == tolower(k) { $1=""; sub(/^[ \t]+/, ""); print; exit }'
+}
+
+# Erkennt Konflikte in der sshd_config, die eine Härtung unterlaufen.
+#
+# 1. Match-Blöcke: dort gilt "first obtained value wins" - ein
+#    "Match Address ... / PasswordAuthentication yes" schlägt die globale
+#    Direktive und die Härtung bliebe wirkungslos.
+# 2. Eingerückte Direktiven: sie gehören praktisch immer zu einem
+#    Match-Block.
+#
+# Rückgabe: 0 = kein Konflikt
+#            1 = Konflikt (Art in SSH_CONFIG_CONFLICT)
+SSH_CONFIG_CONFLICT=""
+
+ssh_check_config_conflicts() {
+    local config="$1"
+
+    SSH_CONFIG_CONFLICT=""
+
+    if grep -qiE '^[[:space:]]*match[[:space:]]' "$config" 2>/dev/null; then
+        SSH_CONFIG_CONFLICT="Match-Block"
+        return 1
+    fi
+
+    if grep -qE '^[[:space:]]+[A-Za-z]' "$config" 2>/dev/null; then
+        SSH_CONFIG_CONFLICT="eingerückte Direktive"
+        return 1
+    fi
+
+    return 0
+}
+
+# Hat der Login-Benutzer einen nutzbaren SSH-Schlüssel?
+#
+# Ohne authorized_keys wäre die Härtung (Passwort-Authentifizierung
+# abgeschaltet, AllowGroups gesetzt) ein Lockout: nach dem Neustart des
+# Dienstes käme niemand mehr auf den Server - nur noch per Konsole.
+ssh_login_user_has_key() {
+    local user="$1"
+    local home auth_keys
+
+    [ -n "$user" ] || return 1
+
+    home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
+    [ -n "$home" ] || return 1
+
+    auth_keys="$home/.ssh/authorized_keys"
+    [ -s "$auth_keys" ] || return 1
+
+    # Die Datei muss mindestens einen echten Schlüsseleintrag enthalten -
+    # eine Datei mit nur Kommentaren ist kein nutzbarer Schlüssel.
+    grep -qE '^[[:space:]]*(ssh-|ecdsa-|sk-ssh-|sk-ecdsa-)' "$auth_keys" 2>/dev/null
 }
 
 module_main() {
     local config current_port option key
     local login_user
+    local allowed_users user_list user_name
+    local netbird_ip=""
+    local eff_port eff_pw eff_groups eff_root
+    local verify_failed=0
+    local -a block_lines=()
+    local -a managed_keys=()
 
     # Der Benutzer, mit dem anschließend gearbeitet wird - für die Abschluss-
     # Meldung und als Kontrollwert, dass jemand zugreifen kann.
@@ -190,11 +349,44 @@ module_main() {
         fi
     fi
 
+    # K1: Der Login-Benutzer braucht einen nutzbaren SSH-Schlüssel.
+    #
+    # Die Härtung schaltet die Passwort-Authentifizierung ab UND verlangt
+    # die Gruppe 'remotessh'. Fehlt dem Login-Benutzer eine nutzbare
+    # authorized_keys (Cloud-Init-Key, manuell, nie installiert), ist nach
+    # dem Neustart des Dienstes KEIN Login mehr möglich - nur noch per
+    # Konsole. Deshalb wird die Härtung in diesem Fall NICHT angewendet.
+    #
+    # Das ist keine Fehlfunktion des Moduls, sondern eine fehlende
+    # Voraussetzung - deshalb Rückgabe 1 (nicht anwendbar) und nicht 2.
+    if ! ssh_login_user_has_key "$login_user"; then
+        error "Benutzer '$login_user' hat keine nutzbare authorized_keys."
+        warning "Ohne SSH-Schlüssel führt die Härtung zum Lockout - Passwort-Authentifizierung und AllowGroups bleiben unverändert."
+        warning "Bitte zuerst einen SSH-Schlüssel für '$login_user' hinterlegen und das Setup wiederholen."
+        skip "SSH-Härtung übersprungen - fehlende Voraussetzung (SSH-Schlüssel für '$login_user')."
+        SSH_PORT="$(ssh_current_port)"
+        export SSH_PORT
+        return 1
+    fi
+
     if ! confirm "Soll der SSH-Dienst gehärtet werden (Port ändern, Key-Auth erzwingen)?" "n"; then
         warning "SSH-Härtung übersprungen."
         SSH_PORT="$(ssh_current_port)"
         export SSH_PORT
         return 0
+    fi
+
+    # M5: Match-Blöcke und eingerückte Direktiven unterlaufen die Härtung.
+    # In einem Match-Block gilt "first obtained value wins" - die globale
+    # Direktive ginge dort unter. Ohne diese Prüfung meldete der Audit
+    # fälschlich "ok", obwohl die Passwort-Authentifizierung aktiv blieb.
+    if ! ssh_check_config_conflicts "$config"; then
+        error "Die sshd_config enthält ein $SSH_CONFIG_CONFLICT - die Härtung wird nicht angewendet."
+        warning "In einem Match-Block gilt 'first obtained value wins': die globale Direktive würde dort untergehen."
+        warning "Bitte die Konfiguration bereinigen - die sshd_config bleibt unverändert."
+        SSH_PORT="$(ssh_current_port)"
+        export SSH_PORT
+        return 2
     fi
 
     # --- SSH-Port ändern ---
@@ -214,46 +406,28 @@ module_main() {
     # Backup der SSH-Konfiguration erstellen
     create_backup "$config"
 
-    debug "Ändere SSH-Port in $config"
-    if ! run_eval "sed -i 's/^#*Port.*/Port $SSH_PORT/' '$config'"; then
-        error "SSH-Port-Änderung fehlgeschlagen"
-        SSH_PORT="$current_port"
-        export SSH_PORT
-        return 2
-    fi
-
-    success "SSH-Port wurde auf $SSH_PORT geändert."
-
     # --- SSH-Konfiguration härten ---
     info "Konfiguriere erweiterte SSH-Sicherheit..."
 
+    # Alle Direktiven, die dieses Modul setzt, stehen in EINEM verwalteten
+    # Block. Der Block ersetzt einen vorhandenen Block - die Datei wächst
+    # dadurch nicht mehr bei jedem Lauf.
+    block_lines=("Port $SSH_PORT")
+
     if config_bool DISABLE_ROOT_LOGIN; then
         debug "Deaktiviere SSH Root-Login"
-        if ! run_eval "sed -i 's/^#*PermitRootLogin.*/PermitRootLogin no/' '$config'"; then
-            error "Root-Login-Deaktivierung fehlgeschlagen"
-            return 2
-        fi
+        block_lines+=("PermitRootLogin no")
     else
         warning "DISABLE_ROOT_LOGIN ist nicht gesetzt - Root-Login bleibt in der sshd_config unverändert."
     fi
 
     debug "Deaktiviere SSH Passwort-Authentifizierung"
-    if ! run_eval "sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' '$config'"; then
-        error "Passwort-Authentifizierung-Deaktivierung fehlgeschlagen"
-        return 2
-    fi
+    block_lines+=("PasswordAuthentication no")
 
     # SSH-Zugriff nur für remotessh-Gruppe erlauben
     info "Beschränke SSH-Zugriff auf die 'remotessh'-Gruppe..."
     debug "Konfiguriere AllowGroups für remotessh"
-
-    # Entferne eventuell existierende AllowGroups/AllowUsers Einträge
-    run_eval "sed -i '/^#*AllowGroups/d' '$config'"
-    run_eval "sed -i '/^#*AllowUsers/d' '$config'"
-
-    ssh_append_lines "$config" \
-        "# SSH-Zugriff nur für remotessh-Gruppe" \
-        "AllowGroups remotessh"
+    block_lines+=("AllowGroups remotessh")
 
     # --- Benutzerbezogene Beschränkung (AllowUsers) ---
     # AllowGroups und AllowUsers wirken zusammen (UND): Ein Benutzer muss in
@@ -262,10 +436,8 @@ module_main() {
     # Sicherheitsregel: Der Admin-Benutzer wird IMMER mit aufgenommen. Ohne
     # diese Absicherung koennte ein Tippfehler in der Liste den einzigen
     # SSH-Zugang des Servers abschneiden.
-    local allowed_users
     allowed_users="$(config_get SSH_ALLOWED_USERS "")"
     if [ -n "$allowed_users" ]; then
-        local user_list user_name
         user_list=""
         for user_name in ${allowed_users//,/ }; do
             user_name="$(echo "$user_name" | xargs)"
@@ -288,9 +460,7 @@ module_main() {
 
         if [ -n "$user_list" ]; then
             info "Beschränke SSH-Zugriff auf Benutzer: $user_list"
-            ssh_append_lines "$config" \
-                "# SSH-Zugriff nur für die gelisteten Benutzer" \
-                "AllowUsers $user_list"
+            block_lines+=("AllowUsers $user_list")
         fi
     else
         debug "SSH_ALLOWED_USERS nicht gesetzt - Zugriff regelt allein die Gruppe remotessh"
@@ -300,14 +470,10 @@ module_main() {
     # Der Dienst bindet dann nur an die NetBird-IP. Aus dem Internet ist der
     # SSH-Port damit nicht erreichbar - automatische Scanner sehen nichts.
     if config_bool SSH_NETBIRD_ONLY; then
-        local netbird_ip
         netbird_ip="$(ssh_netbird_ip)"
         if [ -n "$netbird_ip" ]; then
             info "Binde SSH an das NetBird-Interface ($netbird_ip) - nur im Mesh erreichbar."
-            run_eval "sed -i '/^#*ListenAddress/d' '$config'"
-            ssh_append_lines "$config" \
-                "# SSH nur ueber das NetBird-Interface erreichbar" \
-                "ListenAddress $netbird_ip"
+            block_lines+=("ListenAddress $netbird_ip")
         else
             warning "SSH_NETBIRD_ONLY ist gesetzt, aber es laeuft kein NetBird - SSH bleibt auf allen Interfaces erreichbar."
         fi
@@ -316,17 +482,38 @@ module_main() {
     # Zusätzliche SSH-Härtungs-Optionen
     info "Aktiviere zusätzliche SSH-Sicherheitsoptionen..."
     debug "Erweiterte SSH-Härtung"
+    block_lines+=("${SSH_HARDEN_OPTIONS[@]}")
 
+    # Liste der Direktiven, die dieses Modul verwaltet. Ihre aktiven
+    # Vorkommen werden vorher aus der Datei entfernt - der verwaltete
+    # Block setzt sie neu. Ohne dieses Entfernen gewinnt die erste
+    # Fundstelle ("first obtained value wins") und die Härtung bliebe
+    # wirkungslos.
+    #
+    # Auskommentierte Zeilen bleiben unangetastet - sshd ignoriert sie.
+    managed_keys=(Port PermitRootLogin PasswordAuthentication AllowGroups AllowUsers)
     for option in "${SSH_HARDEN_OPTIONS[@]}"; do
-        key=$(echo "$option" | cut -d' ' -f1)
-        debug "Setze SSH-Option: $option"
+        managed_keys+=("$(echo "$option" | cut -d' ' -f1)")
+    done
+    if [ -n "$netbird_ip" ]; then
+        managed_keys+=("ListenAddress")
+    fi
 
-        # Entferne existierende Einträge für diese Option
-        run_eval "sed -i '/^#*$key /d' '$config'"
+    debug "Entferne alte Vorkommen der verwalteten Direktiven: ${managed_keys[*]}"
+    for key in "${managed_keys[@]}"; do
+        run_eval "sed -i -E '/^[[:space:]]*${key}[[:space:]]/d' '$config'"
     done
 
-    ssh_append_lines "$config" "# Erweiterte SSH-Sicherheitsoptionen" \
-        "${SSH_HARDEN_OPTIONS[@]}"
+    # Verwalteten Block schreiben (ersetzt einen vorhandenen Block)
+    if ! ssh_write_managed_block "$config" "${block_lines[@]}"; then
+        error "SSH-Konfiguration konnte nicht geschrieben werden."
+        ssh_restore_config "$config"
+        SSH_PORT="$(ssh_current_port)"
+        export SSH_PORT
+        return 2
+    fi
+
+    success "SSH-Port wurde auf $SSH_PORT geändert."
 
     # --- Konfiguration prüfen, BEVOR der Dienst neu gestartet wird ---
     # Das ist der wichtigste Schritt des ganzen Moduls: Eine syntaktisch
@@ -349,6 +536,47 @@ module_main() {
         warning "Konfiguration konnte nicht geprüft werden - der Neustart wird trotzdem versucht."
     else
         success "SSH-Konfiguration ist gültig."
+    fi
+
+    # Ist-Zustand gegen den Zielzustand prüfen.
+    #
+    # "sshd -T" liefert die Konfiguration so, wie der Dienst sie tatsächlich
+    # auswertet. Nur so wird bemerkt, wenn eine eingebundene Datei oder ein
+    # Match-Block die Härtung unterläuft - der Dienst wird in diesem Fall
+    # nicht neu gestartet.
+    if ssh_read_effective_config "$config"; then
+        eff_port="$(ssh_effective_value port)"
+        eff_pw="$(ssh_effective_value passwordauthentication)"
+        eff_groups="$(ssh_effective_value allowgroups)"
+        eff_root="$(ssh_effective_value permitrootlogin)"
+
+        [ "$eff_port" = "$SSH_PORT" ] || {
+            error "Der effektive SSH-Port ist '$eff_port' statt '$SSH_PORT'."
+            verify_failed=1
+        }
+        [ "$eff_pw" = "no" ] || {
+            error "Die effektive Passwort-Authentifizierung ist '$eff_pw' statt 'no'."
+            verify_failed=1
+        }
+        [ "$eff_groups" = "remotessh" ] || {
+            error "Die effektive AllowGroups-Liste ist '$eff_groups' statt 'remotessh'."
+            verify_failed=1
+        }
+        if config_bool DISABLE_ROOT_LOGIN && [ "$eff_root" != "no" ]; then
+            error "Der effektive Root-Login ist '$eff_root' statt 'no'."
+            verify_failed=1
+        fi
+
+        if [ "$verify_failed" = "1" ]; then
+            error "Die effektive SSH-Konfiguration entspricht nicht dem Zielzustand - der Dienst wird NICHT neu gestartet."
+            ssh_restore_config "$config"
+            SSH_PORT="$(ssh_current_port)"
+            export SSH_PORT
+            return 2
+        fi
+        success "Effektive SSH-Konfiguration entspricht dem Zielzustand."
+    else
+        warning "Die effektive SSH-Konfiguration konnte nicht ausgewertet werden (sshd -T)."
     fi
 
     info "Starte SSH-Dienst neu, um Änderungen zu übernehmen..."
@@ -445,7 +673,8 @@ ssh_netbird_ip() {
 }
 
 module_status() {
-    local config port
+    local config port eff_pw eff_groups eff_root
+
     config="$(ssh_config_file)"
     port="$(ssh_current_port)"
 
@@ -455,17 +684,30 @@ module_status() {
     fi
 
     local details="Port $port"
-    if grep -qE "^#*PermitRootLogin[[:space:]]+no" "$config" 2>/dev/null; then
+
+    # Ist-Zustand aus der effektiven Konfiguration - ein Regex auf die
+    # Datei übersieht Match-Blöcke und eingebundene Dateien.
+    if ssh_read_effective_config "$config"; then
+        eff_root="$(ssh_effective_value permitrootlogin)"
+        eff_pw="$(ssh_effective_value passwordauthentication)"
+        eff_groups="$(ssh_effective_value allowgroups)"
+    else
+        eff_root=""
+        eff_pw=""
+        eff_groups=""
+    fi
+
+    if [ "$eff_root" = "no" ]; then
         details="$details, Root-Login aus"
     else
         details="$details, Root-Login AN"
     fi
-    if grep -qE "^#*PasswordAuthentication[[:space:]]+no" "$config" 2>/dev/null; then
+    if [ "$eff_pw" = "no" ]; then
         details="$details, nur Schlüssel"
     else
         details="$details, Passwort ERLAUBT"
     fi
-    if grep -qE "^AllowGroups[[:space:]]+remotessh" "$config" 2>/dev/null; then
+    if [ "$eff_groups" = "remotessh" ]; then
         details="$details, nur remotessh"
     fi
 
@@ -475,8 +717,15 @@ module_status() {
 # Ziel: Port aus der Config, Root-Login aus, nur Schlüssel-Login und Zugriff
 # ausschliesslich über 'remotessh'. Alle Einzelabweichungen sammeln sich im
 # Detailfeld, damit genau eine Zeile entsteht.
+#
+# Der Ist-Zustand kommt aus "sshd -T" - das ist die Konfiguration, wie der
+# Dienst sie tatsächlich auswertet (inklusive Match-Blöcken und
+# eingebundenen Dateien). Ein Regex auf der Datei meldete fälschlich "ok",
+# obwohl ein Match-Block mit "PasswordAuthentication yes" die globale
+# Direktive überschrieb.
 module_audit() {
-    local config port missing=""
+    local config port missing="" source="sshd_config (Datei)"
+    local eff_port="" eff_pw="" eff_groups="" eff_root=""
 
     config="$(ssh_config_file)"
     if [ ! -f "$config" ]; then
@@ -489,22 +738,42 @@ module_audit() {
         return 0
     fi
 
-    port="$(ssh_current_port)"
+    if ssh_read_effective_config "$config"; then
+        source="sshd -T"
+        eff_port="$(ssh_effective_value port)"
+        eff_pw="$(ssh_effective_value passwordauthentication)"
+        eff_groups="$(ssh_effective_value allowgroups)"
+        eff_root="$(ssh_effective_value permitrootlogin)"
+    else
+        # Rückfall auf die Datei. Der Ist-Zustand ist dann nur eingeschränkt
+        # bekannt - Match-Blöcke werden nicht ausgewertet.
+        eff_port="$(grep -E '^[[:space:]]*Port[[:space:]]+' "$config" 2>/dev/null | awk '{print $2}' | tail -n1)"
+        eff_pw="$(grep -E '^[[:space:]]*PasswordAuthentication[[:space:]]+' "$config" 2>/dev/null | awk '{print $2}' | head -n1)"
+        eff_groups="$(grep -E '^[[:space:]]*AllowGroups[[:space:]]+' "$config" 2>/dev/null | head -n1 | awk '{$1=""; print}' | xargs)"
+        eff_root="$(grep -E '^[[:space:]]*PermitRootLogin[[:space:]]+' "$config" 2>/dev/null | awk '{print $2}' | head -n1)"
+    fi
+
+    port="${eff_port:-$(ssh_current_port)}"
     if [ "$port" != "$SSH_PORT" ]; then
         missing="Port $port statt $SSH_PORT"
     fi
 
-    if config_bool DISABLE_ROOT_LOGIN \
-        && ! grep -qE "^#*PermitRootLogin[[:space:]]+no" "$config" 2>/dev/null; then
-        missing="${missing:+$missing, }PermitRootLogin nicht auf no"
+    if config_bool DISABLE_ROOT_LOGIN && [ "$eff_root" != "no" ]; then
+        missing="${missing:+$missing, }PermitRootLogin ist '$eff_root' statt no"
     fi
 
-    if ! grep -qE "^#*PasswordAuthentication[[:space:]]+no" "$config" 2>/dev/null; then
-        missing="${missing:+$missing, }PasswordAuthentication nicht auf no"
+    if [ "$eff_pw" != "no" ]; then
+        missing="${missing:+$missing, }PasswordAuthentication ist '$eff_pw' statt no"
     fi
 
-    if ! grep -qE "^AllowGroups[[:space:]]+remotessh" "$config" 2>/dev/null; then
-        missing="${missing:+$missing, }AllowGroups remotessh fehlt"
+    if [ "$eff_groups" != "remotessh" ]; then
+        missing="${missing:+$missing, }AllowGroups ist '$eff_groups' statt remotessh"
+    fi
+
+    # Der Auswertungsweg wird genannt - bei der Datei-Auswertung können
+    # Match-Blöcke nicht berücksichtigt werden.
+    if [ "$source" != "sshd -T" ]; then
+        missing="${missing:+$missing, }nur $source ausgewertet"
     fi
 
     if [ -z "$missing" ]; then

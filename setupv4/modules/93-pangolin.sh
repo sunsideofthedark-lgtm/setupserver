@@ -6,8 +6,15 @@
 # Site beim Pangolin-Server und legt die Tunnel-Ressourcen an.
 #
 # Verzeichnis: /opt/komodo/stacks/newt_<hostname>
-# Der Newt-Container selbst läuft im externen Netzwerk newt_talk, das bereits
-# durch das Komodo-Modul (Periphery) angelegt sein sollte.
+# Der Newt-Container selbst läuft im externen Netzwerk newt_talk.
+#
+# ABHÄNGIGKEIT: Das Netzwerk "newt_talk" legt das DOCKER-Modul an
+# (modules/80-docker.sh, Funktion docker_create_newt_network) - NICHT das
+# Komodo-Modul. Wird das Docker-Netzwerk dort abgelehnt oder fehlt das
+# Docker-Modul im Plan, startet "docker compose" nicht ("network newt_talk
+# not found"). Das Modul prüft die Existenz des Netzwerks deshalb vorher
+# und bricht mit einer klaren Meldung ab, statt an der compose-Datei zu
+# scheitern.
 #
 # SICHERHEIT: Der Site Provisioning Key (SPK) steht in der compose.yml und wird
 # im Klartext an den Container übergeben - so verlangt es die Pangolin/newt-
@@ -48,6 +55,17 @@ MODULE_SWITCH="INSTALL_PANGOLIN"
 
 PANGOLIN_DEFAULT_ENDPOINT="https://pangolin.sunriseing.dev"
 PANGOLIN_STACK_BASE="/opt/komodo/stacks"
+PANGOLIN_NETWORK="newt_talk"
+
+# Gibt es das externe Docker-Netzwerk "newt_talk"?
+#
+# Das Netzwerk legt das Docker-Modul an. Fehlt es, startet der Newt-Container
+# nicht - die compose.yml verweist darauf als externes Netzwerk.
+pangolin_network_exists() {
+    [ "$DRY_RUN" = "1" ] && return 0
+
+    docker network inspect "$PANGOLIN_NETWORK" >/dev/null 2>&1
+}
 
 # Erzwingt https:// und entfernt einen abschliessenden Slash. http:// wird
 # bewusst hochgezogen - der Provisioning-Key darf nicht im Klartext übertragen
@@ -106,6 +124,18 @@ module_main() {
         info "Docker über das Modul 'docker' nachinstallieren und dieses Modul danach erneut starten."
         log_action "PANGOLIN_SPK" "Docker not installed - module skipped"
         return 1
+    fi
+
+    # --- Netzwerk-Voraussetzung ---
+    # Das externe Netzwerk "newt_talk" wird vom Docker-Modul angelegt.
+    # Fehlt es, startet "docker compose" mit "network newt_talk not found"
+    # fehl - ohne jeden Hinweis, was zu tun ist. Deshalb wird vorher
+    # geprüft und mit einer klaren Meldung abgebrochen.
+    if ! pangolin_network_exists; then
+        error "Das Docker-Netzwerk '${PANGOLIN_NETWORK}' existiert nicht."
+        error "Es wird vom Docker-Modul (80-docker.sh) angelegt - bitte dieses zuerst ausführen."
+        log_action "PANGOLIN_SPK" "Docker network ${PANGOLIN_NETWORK} missing"
+        return 2
     fi
 
     echo ""
@@ -201,7 +231,7 @@ services:
       # Docker Socket für Container-Management
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
-      - newt_talk
+      - ${PANGOLIN_NETWORK}
     environment:
       MTU: 1200
       DOCKER_SOCKET: /var/run/docker.sock
@@ -213,7 +243,7 @@ services:
       --name "${site_name}"
 
 networks:
-  newt_talk:
+  ${PANGOLIN_NETWORK}:
     external: true
 EOF
 )

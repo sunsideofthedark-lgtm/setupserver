@@ -36,17 +36,37 @@ MODULE_SWITCH="INSTALL_HTOP INSTALL_IOTOP INSTALL_NETHOGS INSTALL_NCUDU INSTALL_
 # key|paket(e)|Kommando zur Prüfung
 #   key     - Config-Schalter
 #   paket   - was an install_package übergeben wird
-#   kommando - Binary, mit dem im Status geprüft wird (darf leer sein)
+#   kommando - Binary, mit dem im Status geprüft wird. Mehrere Kommandos
+#              sind möglich (mit Leerzeichen getrennt) - dann zählt, dass
+#              mindestens eines davon vorhanden ist. Leer = keine Prüfung.
 MONTOOLS_LIST=(
     "INSTALL_HTOP|htop|htop"
     "INSTALL_IOTOP|iotop|iotop"
     "INSTALL_NETHOGS|nethogs|nethogs"
     "INSTALL_NCUDU|ncdu|ncdu"
     "INSTALL_TMUX|tmux|tmux"
-    "INSTALL_DB_CLIENTS|mariadb-client postgresql-client|"
+    "INSTALL_DB_CLIENTS|mariadb-client postgresql-client|mariadb psql"
     "INSTALL_GIT|git|git"
     "INSTALL_ZIP|zip unzip|zip"
 )
+
+# Ist mindestens eines der genannten Kommandos vorhanden?
+#
+# Die DB-Clients bestehen aus zwei Paketen (mariadb-client und
+# postgresql-client) - es gibt kein einzelnes Kommando, das beide
+# abdeckt. Für den Status zählt, dass mindestens eines davon installiert
+# ist. Ohne diese Prüfung konnte der Status nie "8/8 vorhanden" zeigen.
+montools_command_present() {
+    local cmd
+
+    for cmd in $1; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+
+    return 1
+}
 
 module_main() {
     local entry key packages installed=0 failed=0
@@ -98,7 +118,7 @@ module_status() {
         IFS='|' read -r key _ command <<< "$entry"
         [ -n "$command" ] || continue
 
-        if command -v "$command" >/dev/null 2>&1; then
+        if montools_command_present "$command"; then
             present=$((present + 1))
         else
             missing="${missing} ${key#INSTALL_}"
@@ -133,12 +153,12 @@ module_audit() {
         config_bool "$key" || continue
         wanted=$((wanted + 1))
 
-        # Ohne Pruefkommando (DB-Clients) gibt es nichts zu bewerten
+        # Ohne Pruefkommando gibt es nichts zu bewerten
         if [ -z "$command" ]; then
             continue
         fi
 
-        command -v "$command" >/dev/null 2>&1 || missing="${missing}${key#INSTALL_} "
+        montools_command_present "$command" || missing="${missing}${key#INSTALL_} "
     done
 
     if [ "$wanted" -eq 0 ]; then

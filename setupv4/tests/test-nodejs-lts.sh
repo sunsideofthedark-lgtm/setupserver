@@ -60,7 +60,14 @@ MODULES_DIR="$1"
 . "$MODULES_DIR/84-nodejs.sh" 2>/dev/null
 
 case "$2" in
-    target)   node_target_major ;;
+    target)
+        # node_target_major liefert das Ergebnis in der globalen Variablen
+        # NODE_TARGET_MAJOR - nicht auf stdout. Grund: der Aufrufer darf den
+        # Aufruf nicht in einer Command-Substitution einbetten, sonst ginge
+        # NODEJS_PINNED im Elternprozess verloren.
+        node_target_major >/dev/null
+        printf '%s\n' "$NODE_TARGET_MAJOR"
+        ;;
     installed) node_installed_major ;;
     pinned)
         # node_target_major setzt das Flag - es muss aber zuerst laufen.

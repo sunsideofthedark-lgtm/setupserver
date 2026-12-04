@@ -43,6 +43,16 @@ module_main() {
         success "NGINX installiert und gestartet."
     else
         warning "NGINX ist bereits installiert."
+        # Auch im Zweig "bereits installiert" muss der Dienst laufen - das
+        # Zielmodell des Audits ist "installiert und aktiv". Ohne das bliebe
+        # der Dienst inaktiv und der Audit meldete eine Abweichung, die
+        # niemand behoben bekäme.
+        manage_service enable nginx
+        if ! manage_service start nginx; then
+            error "NGINX konnte nicht gestartet werden."
+            return 2
+        fi
+        success "NGINX aktiviert und gestartet."
     fi
 
     # --- CrowdSec-Hooks: nur wenn auf dem Server auch CrowdSec läuft ---
@@ -69,7 +79,7 @@ module_status() {
 
     local version active="inaktiv"
     version="$(nginx -v 2>&1 | sed 's|.*nginx/||')"
-    systemctl is-active --quiet nginx 2>/dev/null && active="aktiv"
+    manage_service is-active nginx >/dev/null 2>&1 && active="aktiv"
 
     echo "Version ${version}, ${active}"
 }
@@ -92,7 +102,7 @@ module_audit() {
     fi
 
     version="$(nginx -v 2>&1 | sed 's|.*nginx/||')"
-    systemctl is-active --quiet nginx 2>/dev/null && active="aktiv"
+    manage_service is-active nginx >/dev/null 2>&1 && active="aktiv"
 
     if [ "$active" != "aktiv" ]; then
         echo "abweichung|INSTALL_NGINX ist gesetzt, 'systemctl enable --now nginx' steht aus|NGINX ${version} installiert, Dienst inaktiv"

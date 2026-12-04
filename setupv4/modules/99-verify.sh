@@ -184,7 +184,11 @@ module_main() {
     echo -e "${C_YELLOW}📝 Nächste Schritte:${C_RESET}"
     echo -e "     1. Testen Sie die SSH-Verbindung in einem NEUEN Terminal"
     echo -e "     2. Verwenden Sie den gespeicherten privaten SSH-Schlüssel"
-    echo -e "     3. Starten Sie den Server neu: ${C_BLUE}sudo reboot${C_RESET}"
+    # Der Neustart wird nur empfohlen, wenn er wirklich noetig ist - die
+    # Entscheidung faellt reboot_required.
+    if reboot_required; then
+        echo -e "     3. Starten Sie den Server neu: ${C_BLUE}sudo reboot${C_RESET}"
+    fi
     echo ""
     echo -e "${C_RED}⚠️  KRITISCH: Testen Sie die SSH-Verbindung BEVOR Sie sich abmelden!${C_RESET}"
     echo ""
@@ -195,11 +199,12 @@ module_main() {
     echo -e "${C_YELLOW}===================================================================${C_RESET}"
     # reboot_required liefert 0 zurück, wenn KEIN Neustart nötig ist -
     # die Begründung gehört also in den Zweig, in dem ein Neustart nötig ist.
-    if ! reboot_required; then
+    if reboot_required; then
         echo -e "${C_YELLOW}Ein Neustart ist erforderlich: ${REBOOT_REASONS}${C_RESET}"
         echo -e "${C_YELLOW}(erkannt über ${REBOOT_SOURCE})${C_RESET}"
     else
-        echo -e "${C_YELLOW}Der Server sollte neu gestartet werden, um alle Änderungen zu übernehmen.${C_RESET}"
+        echo -e "${C_GREEN}Kein Neustart erforderlich - alle Änderungen sind bereits aktiv.${C_RESET}"
+        echo -e "${C_YELLOW}Ein Neustart ist optional und kann später erfolgen.${C_RESET}"
     fi
     echo -e "${C_YELLOW}===================================================================${C_RESET}"
     echo ""
@@ -250,7 +255,9 @@ module_audit() {
     fi
 
     if [ "$net" != "online" ] || [ "$docker_state" != "erreichbar" ]; then
-        echo "abweichung|Netzwerk ${net}, Docker ${docker_state}|Abschlussprüfung nicht bestanden"
+        # Feld 2 ist der Ist-Zustand, Feld 3 der Zielzustand - show_audit
+        # druckt "ist: <Feld 2>" und "soll: <Feld 3>".
+        echo "abweichung|Netzwerk ${net}, Docker ${docker_state}|Netzwerk online, Docker erreichbar"
         return 0
     fi
 

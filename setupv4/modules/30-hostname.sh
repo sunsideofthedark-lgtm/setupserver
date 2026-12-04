@@ -22,6 +22,10 @@ MODULE_TAGS=("system")
 # Command-Substitution die Ausgaben der Fragefunktionen verschluckt).
 NEW_HOSTNAME=""
 
+# Die Datei mit den Hosts-Einträgen. Überschreibbar, damit die Tests ohne
+# Eingriff in /etc/hosts arbeiten können.
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
+
 # Fragt interaktiv nach einem neuen Hostnamen. Die Schleife entspricht dem
 # Original: leere Eingabe und ungültige Namen werden erneut nachgefragt.
 hostname_ask_new() {
@@ -56,6 +60,134 @@ hostname_ask_new() {
     done
 }
 
+# Schreibt den /etc/hosts-Eintrag für den neuen Hostnamen.
+#
+# Die alte Implementation ersetzte die GESAMTE Zeile - damit gingen die
+# statische IP und alle Aliase verloren: aus "10.0.0.5 myserver othername"
+# wurde "127.0.1.1 myserver". Jetzt wird der Ist-Zustand geparst:
+#
+#   - die 127.0.1.1-Zeile behält ihre IP und ihre Namensliste; der alte
+#     Hostname verschwindet, der neue kommt dazu
+#   - steht der neue Hostname auf einer anderen IP, wird er dort entfernt
+#     und bekommt eine eigene Zeile "127.0.1.1 <name>"
+#
+# Rückgabe: 0 = /etc/hosts aktualisiert
+#            1 = Fehler
+hostname_update_hosts() {
+    local name="$1"
+    local old="$2"
+    local file="$HOSTS_FILE"
+    local tmp line ip rest n
+    local saw_loopback=0 has_name=0 removed
+    local -a names=() newnames=()
+
+    tmp="$(mktemp)" || {
+        error "Temporäre Datei konnte nicht angelegt werden."
+        return 1
+    }
+
+    : > "$tmp"
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Kommentar- und Leerzeilen unveraendert uebernehmen
+        if [ -z "${line//[[:space:]]/}" ] || [[ "$line" =~ ^[[:space:]]*# ]]; then
+            printf '%s\n' "$line" >> "$tmp"
+            continue
+        fi
+
+        read -r ip rest <<< "$line"
+        names=()
+        read -ra names <<< "$rest"
+
+        if [ "$ip" = "127.0.1.1" ]; then
+            # Die kanonische Loopback-Zeile: die IP bleibt, der alte
+            # Hostname verschwindet, alle anderen Namen bleiben erhalten.
+            saw_loopback=1
+            newnames=()
+            for n in "${names[@]}"; do
+                [ -n "$n" ] || continue
+                [ "$n" = "$old" ] && continue
+                newnames+=("$n")
+            done
+            if [ ${#newnames[@]} -gt 0 ]; then
+                printf '127.0.1.1 %s\n' "${newnames[*]}" >> "$tmp"
+            else
+                printf '127.0.1.1\n' >> "$tmp"
+            fi
+            continue
+        fi
+
+        # Andere IP: kommt der neue Hostname dort vor, wird er entfernt -
+        # die IP und die anderen Namen dieser Zeile bleiben erhalten.
+        newnames=()
+        removed=0
+        for n in "${names[@]}"; do
+            [ -n "$n" ] || continue
+            if [ "$n" = "$name" ]; then
+                removed=1
+                continue
+            fi
+            newnames+=("$n")
+        done
+
+        if [ "$removed" = "1" ]; then
+            if [ ${#newnames[@]} -gt 0 ]; then
+                printf '%s %s\n' "$ip" "${newnames[*]}" >> "$tmp"
+            else
+                printf '%s\n' "$ip" >> "$tmp"
+            fi
+            continue
+        fi
+
+        printf '%s\n' "$line" >> "$tmp"
+    done < "$file"
+
+    # Steht der neue Hostname schon auf der 127.0.1.1-Zeile, ist er
+    # gesetzt. Andernfalls bekommt er eine eigene Zeile.
+    if [ "$saw_loopback" = "1" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ ^127\.0\.1\.1[[:space:]]+ ]] \
+               && [[ " $line " == *" $name "* ]]; then
+                has_name=1
+                break
+            fi
+        done < "$tmp"
+    fi
+
+    if [ "$has_name" = "0" ]; then
+        printf '127.0.1.1 %s\n' "$name" >> "$tmp"
+    fi
+
+    if ! cat "$tmp" > "$file"; then
+        error "/etc/hosts konnte nicht geschrieben werden."
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+# Holt die letzte Sicherung von /etc/hosts zurueck.
+hostname_restore_hosts() {
+    local file="$HOSTS_FILE"
+    local backup_dir="${BACKUP_DIR:-/var/backups/serversetup}"
+    local newest
+
+    newest=$(ls -1t "$backup_dir"/$(echo "$file" | tr '/' '_').*.bak 2>/dev/null | head -n1)
+    if [ -z "$newest" ]; then
+        error "Keine Sicherung für $file gefunden - bitte manuell prüfen!"
+        return 1
+    fi
+
+    if cp -p "$newest" "$file" 2>/dev/null; then
+        success "/etc/hosts aus $newest wiederhergestellt."
+        return 0
+    fi
+
+    error "Wiederherstellung von /etc/hosts fehlgeschlagen!"
+    return 1
+}
+
 hostname_apply() {
     local current="$1"
     local new="$2"
@@ -63,7 +195,7 @@ hostname_apply() {
     info "Ändere Hostname von '$current' zu '$new'..."
 
     # Backup von /etc/hosts erstellen
-    create_backup "/etc/hosts"
+    create_backup "$HOSTS_FILE"
 
     debug "Ausführung: hostnamectl set-hostname '$new'"
     if ! run_cmd hostnamectl set-hostname "$new"; then
@@ -74,24 +206,20 @@ hostname_apply() {
     # /etc/hosts aktualisieren
     debug "Aktualisiere /etc/hosts"
 
+    if ! hostname_update_hosts "$new" "$current"; then
+        error "Aktualisierung von /etc/hosts fehlgeschlagen - die Datei wird zurückgerollt."
+        hostname_restore_hosts
+        return 1
+    fi
+
     # Der neue Hostname muss in /etc/hosts stehen. Geprüft wird deshalb auf
     # den Hostnamen selbst - eine 127.0.1.1-Zeile, die einen anderen Namen
     # trägt (z. B. "localhost" oder den alten Hostnamen), löst den Server
     # nicht unter dem neuen Namen auf.
-    if grep -qE "(^|[[:space:]])${new}([[:space:]]|\$)" /etc/hosts 2>/dev/null; then
-        # Die Zeile gibt es schon - sie wird durch den kanonischen Eintrag
-        # 127.0.1.1 ersetzt.
-        debug "Ersetze vorhandene Zeile für '$new' in /etc/hosts"
-        run_eval "sed -i -E 's|^[^#]*[[:space:]]+${new}([[:space:]].*)?\$|127.0.1.1\\t${new}|' /etc/hosts"
-    elif grep -qE "^([^#]*[[:space:]])?127\.0\.1\.1([[:space:]]|\$)" /etc/hosts 2>/dev/null; then
-        # Die 127.0.1.1-Zeile trägt noch einen anderen Namen - sie wird
-        # durch den neuen Hostnamen ersetzt.
-        debug "Ersetze 127.0.1.1-Zeile durch '$new' in /etc/hosts"
-        run_eval "sed -i -E 's|^([^#]*[[:space:]])?127\.0\.1\.1([[:space:]].*)?\$|127.0.1.1\\t${new}|' /etc/hosts"
-    else
-        # Kein passender Eintrag vorhanden - Zeile ergänzen.
-        debug "Ergänze Eintrag für '$new' in /etc/hosts"
-        run_eval "echo '127.0.1.1 $new' >> /etc/hosts"
+    if ! grep -qE "(^|[[:space:]])${new}([[:space:]]|$)" "$HOSTS_FILE" 2>/dev/null; then
+        error "Der neue Hostname '$new' steht nicht in /etc/hosts - die Datei wird zurückgerollt."
+        hostname_restore_hosts
+        return 1
     fi
 
     success "Hostname wurde erfolgreich auf '$new' geändert."
