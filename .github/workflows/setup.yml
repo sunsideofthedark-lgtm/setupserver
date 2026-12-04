@@ -26,6 +26,12 @@ jobs:
           find setupv4 -name '*.sh' -print0 | xargs -0 -n1 bash -n
           bash -n setup-zot-mirrors.sh
 
+      - name: Python-Syntax der Web-Oberflaeche
+        # ast.parse statt py_compile - py_compile legt __pycache__ an und
+        # das waere danach ein unversioniertes Artefakt im Arbeitsbaum.
+        run: |
+          python3 -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())' setupv4/gui/server.py
+
       - name: shellcheck (blockiert bei Fehlern)
         # Fehler-Ebene blockiert den Build. Die Ausnahmen SC2034 (Modul-Metadaten
         # werden vom Loader aus einer anderen Datei gelesen) und SC1091/SC1090
@@ -73,7 +79,7 @@ jobs:
           # Zeichenbereich fuer echte Tokens stammen - sonst wuerde ein
           # Platzhalter wie "ZOT_API_KEY=..." als Treffer gewertet und die
           # CI bei jedem Push rot.
-          if git grep -nE '^\s*(ZOT_API_KEY|KOMODO_PASSKEY|PANGOLIN_SPK|NETBIRD_SETUP_KEY)=["'\'']?[A-Za-z0-9_/+=-]{12,}' -- '*.example' '*.md'; then
+          if git grep -nE '^\s*(ZOT_API_KEY|KOMODO_PASSKEY|PANGOLIN_SPK|NETBIRD_SETUP_KEY|TAILSCALE_AUTH_KEY)=["'\'']?[A-Za-z0-9_/+=-]{12,}' -- '*.example' '*.md'; then
             echo "::error::Es könnten Secrets in versionierten Dateien stehen."
             fail=1
           fi
