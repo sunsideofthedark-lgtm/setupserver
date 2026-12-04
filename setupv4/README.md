@@ -125,8 +125,9 @@ sudo bash setup.sh --gui --gui-bind 10.0.0.5   # private Adresse (NetBird-IP)
 deshalb nur auf `127.0.0.1` oder einer privaten Adresse lauschen. Eine Bindung
 an `0.0.0.0` oder eine öffentliche IP wird **verweigert** (Exit 2). Zusätzlich
 gilt ein Zugriffstoken: es wird beim Start ausgegeben und muss in der URL
-mitgeschickt werden, sonst antwortet der Server mit 403. Für den Zugriff von
-einem anderen Rechner:
+mitgeschickt werden. Die HTML-Seite selbst lädt auch ohne Token, enthält aber
+keine Daten — jede API-Antwort prüft den Token und antwortet sonst mit 403
+(„Zugriff verweigert"). Für den Zugriff von einem anderen Rechner:
 
 ```bash
 ssh -L 8443:127.0.0.1:8443 <benutzer>@<server>
