@@ -28,6 +28,8 @@ MODULES=(
     nodejs
     zot-mirrors
     netbird
+    mesh-vpn
+    mesh-bind
     fail2ban
     crowdsec
     nginx
@@ -124,6 +126,32 @@ INSTALL_NETBIRD=false
 #NETBIRD_SETUP_KEY=""
 #NETBIRD_MGMT_URL="https://netbird.sunriseing.dev"
 INSTALL_TAILSCALE=false
+
+# --- Mesh-VPN: erst das Mesh, dann die Bindung ---
+# Damit der Server nach dem Setup NICHT oeffentlich erreichbar ist, laeuft
+# zuerst das Mesh-Modul (mesh-vpn) und bindet danach das Modul (mesh-bind)
+# den SSH-Server auf die Mesh-IP.
+#
+# MESH_VPN      "netbird" oder "tailscale" - leer = kein Mesh-Profil.
+# MESH_BIND     "true" = sshd hoert danach nur noch auf der Mesh-IP.
+#               "false" = der Server bleibt auf allen Interfaces erreichbar.
+# MESH_ROLLBACK_SECONDS
+#               Wartezeit bis zur automatischen Ruecknahme der Bindung, falls
+#               sich niemand meldet (Standard 600). Ohne diesen Schutz waere
+#               ein Fehler bei der Umstellung ein Totalausfall.
+#
+# Die Bindung erfolgt nur, wenn der Tunnel nachweislich steht - sonst bricht
+# das Setup ab und der Server bleibt erreichbar.
+#
+# Kurzform auf der Kommandozeile: sudo bash setup.sh --mesh netbird
+#MESH_VPN=""
+#MESH_BIND=false
+#MESH_ROLLBACK_SECONDS=600
+# Management-Server fuer die Erreichbarkeitspruefung im Mesh.
+#MESH_VPN_HOST=""
+# Auth-Key ist ein Secret - hier bewusst NICHT eintragen, sondern zur Laufzeit:
+#   TAILSCALE_AUTH_KEY=... sudo -E bash setup.sh --config config/setup.conf
+#TAILSCALE_AUTH_KEY=""
 INSTALL_KOMODO=false
 INSTALL_PANGOLIN=false
 INSTALL_GIT_SSH=true

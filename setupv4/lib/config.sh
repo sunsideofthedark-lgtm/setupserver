@@ -11,15 +11,23 @@
 #
 # Ladereihenfolge (spätere Definition gewinnt):
 #   1. Defaults aus dieser Datei
-#   2. Umgebungsvariablen (z. B. ZOT_API_KEY) - überschreiben nur die Defaults
-#   3. config/setup.conf
-#   4. config/servers/<hostname>.conf  (Server-Profil, falls vorhanden)
+#   2. config/setup.conf
+#   3. config/servers/<hostname>.conf  (Server-Profil, falls vorhanden)
+#   4. Umgebungsvariablen (z. B. ZOT_API_KEY) - haben Vorrang vor der
+#      Config-Datei, damit eine gesetzte Umgebung nicht stillschweigend
+#      von der Datei ueberschrieben wird
 #   5. --set KEY=WERT Argumente der Kommandozeile
+#
+# Punkt 4 wird in config_load umgesetzt: vor dem Sourcen werden die Werte
+# der umgebungsrelevanten Schluessel gesichert (config_capture_env) und
+# danach wiederhergestellt (config_restore_env). --set wird erst in
+# setup.sh angewendet und hat damit die hoechste Prioritaet.
 # ==============================================================================
 
 CONFIG_FILE=""
 CONFIG_LOADED=false
 CONFIG_FILES_LOADED=()
+CONFIG_PROFILE_LOADED=""
 
 # Alle Schlüssel, die eine Konfiguration setzen darf. Wird gegen die tatsächlich
 # in der Datei vorkommenden Zuweisungen geprüft, damit Tippfehler wie
@@ -43,6 +51,7 @@ CONFIG_KNOWN_KEYS=(
     INSTALL_NCUDU INSTALL_HTOP INSTALL_IOTOP INSTALL_NETHOGS INSTALL_TMUX
     INSTALL_GIT INSTALL_ZIP INSTALL_DB_CLIENTS INSTALL_CLAMAV INSTALL_NETBIRD
     NETBIRD_MGMT_URL NETBIRD_SETUP_KEY NETBIRD_CONFIGURE
+    MESH_VPN MESH_BIND MESH_ROLLBACK_SECONDS MESH_VPN_HOST TAILSCALE_AUTH_KEY
     INSTALL_KOMODO KOMODO_PASSKEY KOMODO_ENDPOINT
     INSTALL_PANGOLIN PANGOLIN_SPK
     INSTALL_OMNISIGHT OMNISIGHT_URL OMNISIGHT_TOKEN OMNISIGHT_ROLE OMNISIGHT_INSTALL_URL
@@ -50,9 +59,40 @@ CONFIG_KNOWN_KEYS=(
     GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL
     GIT_SSH_TOKEN_GITHUB GIT_SSH_TOKEN_FORGEJO
     ZOT_MIRRORS ZOT_ENDPOINT ZOT_USERNAME ZOT_API_KEY ZOT_DOCKER_LOGIN
-    MAINTENANCE_DAILY_BACKUP MAINTENANCE_DISK_MONITOR MAINTENANCE_LOGROTATE
+    MAINTENANCE_DISK_MONITOR MAINTENANCE_LOGROTATE
     TUNING_SYSCTL TUNING_SWAP TUNING_SWAP_SIZE TUNING_JOURNALD TUNING_JOURNALD_MAXUSE
 )
+
+# Interne Namen des Setup. Sie steuern den Ablauf des Scripts selbst und
+# duerfen nicht von aussen gesetzt werden: ein gesetztes PATH aendert, worauf
+# run_cmd und manage_service zugreifen, ein gesetztes LOGFILE schreibt das
+# Protokoll an eine fremde Stelle, ein gesetztes SETUP_DIR laesst die Module
+# an einem anderen Ort suchen.
+CONFIG_INTERNAL_KEYS=(
+    SETUP_HOME SETUP_DIR SETUP_TARGET_HOME SETUP_VERSION ORIGIN_DIR
+    MODULES_DIR LIB_DIR CONFIG_DIR SERVERS_CONFIG_DIR LOG_DIR LOGFILE
+    PATH IFS
+    DEBUG DRY_RUN NON_INTERACTIVE ASSUME_YES
+    SETUPV4_RELOCATED SETUPV4_TUI_CHILD TUI_LOG TUI_PROGRESS
+    TUI_CHILD TUI_CHILD_PID TUI_KEY TUI_LINES TUI_COLS TUI_ENTERED
+    CONFIG_FILE CONFIG_LOADED CONFIG_FILES_LOADED
+    AVAILABLE_MODULES SELECTED_MODULES EXPLICIT_MODULES MODULE_RESULTS
+    CURRENT_MODULE
+    REBOOT_REASONS REBOOT_SOURCE REBOOT_NEEDED
+    OS_ID OS_VERSION OS_NAME PKG_MANAGER PKG_UPDATE PKG_UPGRADE PKG_INSTALL
+    PKG_AUTOREMOVE SERVICE_MANAGER FIREWALL_CMD SSH_CONFIG SSH_SERVICE
+    ORIGINAL_ARGS
+)
+
+# Ist der Name ein interner Name des Setup (und damit gesperrt)?
+config_is_internal_key() {
+    local wanted="$1"
+    local key
+    for key in "${CONFIG_INTERNAL_KEYS[@]}"; do
+        [ "$key" = "$wanted" ] && return 0
+    done
+    return 1
+}
 
 # --- Defaults ---
 # Das Muster "${VAR:-wert}" sorgt dafür, dass Werte aus der Umgebung
@@ -127,6 +167,21 @@ config_set_defaults() {
     NETBIRD_MGMT_URL="${NETBIRD_MGMT_URL:-}"
     NETBIRD_SETUP_KEY="${NETBIRD_SETUP_KEY:-}"
     NETBIRD_CONFIGURE="${NETBIRD_CONFIGURE:-}"
+
+    # --- Mesh-VPN (VPN-First-Profil) ---
+    # MESH_VPN waehlt das Mesh: "netbird", "tailscale" oder leer (kein Profil).
+    # MESH_BIND schaltet die Bindung auf die Mesh-IP frei - erst wenn der
+    # Tunnel nachweislich steht, darf sshd auf die Mesh-IP gebunden werden.
+    MESH_VPN="${MESH_VPN:-}"
+    MESH_BIND="${MESH_BIND:-false}"
+    # Wartezeit, bis der Rollback-Timer die Bindung zuruecknimmt, falls sich
+    # niemand nach der Umstellung meldet (z. B. 600 = 10 Minuten).
+    MESH_ROLLBACK_SECONDS="${MESH_ROLLBACK_SECONDS:-600}"
+    # Management-Server, ueber den die Erreichbarkeit im Mesh geprueft wird.
+    MESH_VPN_HOST="${MESH_VPN_HOST:-}"
+    # Auth-Key ist ein Secret - bewusst NICHT in die Config-Datei schreiben,
+    # sondern ueber die Umgebung, --set oder die verdeckte Abfrage setzen.
+    TAILSCALE_AUTH_KEY="${TAILSCALE_AUTH_KEY:-}"
     INSTALL_KOMODO="${INSTALL_KOMODO:-false}"
     KOMODO_PASSKEY="${KOMODO_PASSKEY:-}"
     KOMODO_ENDPOINT="${KOMODO_ENDPOINT:-}"
@@ -162,7 +217,11 @@ git.sunriseing.dev|forgejo|1|https://git.sunriseing.dev}"
     ZOT_DOCKER_LOGIN="${ZOT_DOCKER_LOGIN:-true}"
 
     # --- Wartung ---
-    MAINTENANCE_DAILY_BACKUP="${MAINTENANCE_DAILY_BACKUP:-false}"
+    # MAINTENANCE_DAILY_BACKUP gab es hier als Schluessel, wurde aber von
+    # keinem Modul ausgewertet - ein Schalter, der nichts tut. Er ist
+    # entfernt: eine Config, die ihn setzt, meldet jetzt ueber
+    # config_check_unknown_keys, dass es ihn nicht gibt. Ein taegliches
+    # Backup ist eine eigene Funktion und gehoert in ein eigenes Modul.
     MAINTENANCE_DISK_MONITOR="${MAINTENANCE_DISK_MONITOR:-true}"
     MAINTENANCE_LOGROTATE="${MAINTENANCE_LOGROTATE:-true}"
 
@@ -177,6 +236,88 @@ git.sunriseing.dev|forgejo|1|https://git.sunriseing.dev}"
     if [ -z "${MODULES+x}" ]; then
         MODULES=()
     fi
+}
+
+# --- Vorrang der Umgebung ---
+# Die Umgebung hat Vorrang vor der Config-Datei. Damit das gilt, werden die
+# Werte der umgebungsrelevanten Schluessel VOR dem Laden der Config gesichert
+# und nach dem Sourcen wiederhergestellt.
+#
+# Gesichert werden nur Schluessel, die eine Config ueberhaupt setzen darf -
+# alles andere ist eine lokale Variable des Skripts und darf von der Config
+# nicht betroffen sein.
+CONFIG_ENV_SNAPSHOT=()
+CONFIG_ENV_MODULES_SET=0
+CONFIG_ENV_MODULES=""
+
+# Ist der Name ein Schluessel, den eine Config setzen darf?
+config_env_key_is_relevant() {
+    local name="$1"
+
+    config_is_known_key "$name" && return 0
+
+    # Dynamische Namen: GIT_SSH_TOKEN_<DIENST> werden von den Modulen zur
+    # Laufzeit gebildet (GIT_SSH_TOKEN_${kurz^^}). Sie sind gueltig, auch
+    # wenn sie nicht in der Liste stehen.
+    case "$name" in
+        GIT_SSH_TOKEN_*) return 0 ;;
+    esac
+
+    return 1
+}
+
+# Sichert die Werte der umgebungsrelevanten Schluessel.
+config_capture_env() {
+    CONFIG_ENV_SNAPSHOT=()
+    CONFIG_ENV_MODULES_SET=0
+    CONFIG_ENV_MODULES=""
+
+    local name decl
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        config_env_key_is_relevant "$name" || continue
+
+        decl="$(declare -p "$name" 2>/dev/null)" || continue
+        case "$decl" in
+            "declare -a"*)
+                # MODULES ist das einzige Array in der Liste.
+                if [ "$name" = "MODULES" ]; then
+                    CONFIG_ENV_MODULES_SET=1
+                    CONFIG_ENV_MODULES="$(printf '%s\n' "${MODULES[@]}")"
+                fi
+                continue
+                ;;
+        esac
+
+        # Nur gesetzte Werte merken: ein nicht gesetzter Schluessel darf von
+        # der Config ueberschrieben werden.
+        [ -n "${!name:-}" ] || continue
+        CONFIG_ENV_SNAPSHOT+=("${name}=${!name}")
+    done < <(compgen -v)
+}
+
+# Stellt die gesicherten Umgebungswerte wieder her.
+config_restore_env() {
+    local entry key value item
+
+    if [ "$CONFIG_ENV_MODULES_SET" = "1" ]; then
+        MODULES=()
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            MODULES+=("$item")
+        done <<< "$CONFIG_ENV_MODULES"
+    fi
+
+    [ ${#CONFIG_ENV_SNAPSHOT[@]} -gt 0 ] || return 0
+
+    for entry in "${CONFIG_ENV_SNAPSHOT[@]}"; do
+        key="${entry%%=*}"
+        value="${entry#*=}"
+        printf -v "$key" '%s' "$value"
+        export "$key"
+    done
+
+    return 0
 }
 
 # --- Pfadauflösung für --config ---
@@ -381,6 +522,12 @@ config_load() {
         return 1
     }
 
+    # Die Umgebung hat Vorrang vor der Config-Datei: die vor dem Sourcen
+    # gesicherten Werte werden wiederhergestellt. Ohne diesen Schritt
+    # wuerde eine setup.conf, die alle INSTALL_*-Schalter ausdruecklich
+    # setzt, einen in der Umgebung gesetzten Schalter wieder ueberschreiben.
+    config_restore_env
+
     CONFIG_FILE="$file"
     CONFIG_LOADED=true
     CONFIG_FILES_LOADED+=("$file")
@@ -393,9 +540,12 @@ config_load() {
 # Unbekannte Namen sind fast immer Tippfehler - ein stillschweigend
 # wirkungsloser Schalter wäre bei einer Config für mehrere Server die
 # ungünstigste Eigenschaft des ganzen Systems.
+#
+# Wichtig: die Meldung sagt nicht "wird ignoriert". Die Datei wird gesourct,
+# der Wert gilt also sehr wohl - nur wertet ihn kein Modul aus.
 config_check_unknown_keys() {
     local file="$1"
-    local assignments key
+    local assignments key read_vars
 
     assignments=$(grep -oE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$file" 2>/dev/null \
         | sed -E 's/^[[:space:]]*//; s/^export[[:space:]]+//; s/=$//' \
@@ -403,14 +553,42 @@ config_check_unknown_keys() {
 
     [ -z "$assignments" ] && return 0
 
+    # Die Namen, die im Code gelesen werden. Ein Schluessel, den nirgends
+    # gelesen wird, ist ein Tippfehler. Ein Schluessel, der gelesen wird,
+    # aber nicht in der Liste steht (z. B. ein Modul-eigener Schalter), ist
+    # kein Tippfehler und wird nicht gemeldet.
+    read_vars="$(config_read_variable_names)"
+
     for key in $assignments; do
-        if ! config_is_known_key "$key"; then
-            warning "Unbekannter Config-Schlüssel in $file: '$key'"
-            echo "     Der Schalter wird ignoriert. Prüfe die Schreibweise."
-        fi
+        config_is_known_key "$key" && continue
+
+        case "$read_vars" in
+            *" $key "*) continue ;;
+        esac
+
+        warning "Unbekannter Config-Schlüssel in $file: '$key'"
+        echo "     Der Wert wird gesetzt, aber von keinem Modul ausgewertet. Prüfe die Schreibweise."
     done
 
     return 0
+}
+
+# Alle Variablennamen, die in den Modulen und Bibliotheken gelesen werden.
+# Das ist die Referenz fuer die Frage "wird dieser Schluessel irgendwo
+# ausgewertet?".
+config_read_variable_names() {
+    local -a dirs=()
+
+    [ -n "${MODULES_DIR:-}" ] && [ -d "${MODULES_DIR}" ] && dirs+=("$MODULES_DIR")
+    [ -n "${LIB_DIR:-}" ] && [ -d "${LIB_DIR}" ] && dirs+=("$LIB_DIR")
+
+    if [ ${#dirs[@]} -eq 0 ]; then
+        echo ""
+        return 0
+    fi
+
+    grep -rhoE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "${dirs[@]}" 2>/dev/null \
+        | sed -E 's/^\$\{?//' | sort -u | tr '\n' ' '
 }
 
 config_is_known_key() {
@@ -419,6 +597,14 @@ config_is_known_key() {
     for key in "${CONFIG_KNOWN_KEYS[@]}"; do
         [ "$key" = "$wanted" ] && return 0
     done
+
+    # Dynamische Namen: die Module bilden den Schluessel zur Laufzeit aus dem
+    # Dienstnamen (GIT_SSH_TOKEN_${kurz^^}). Sie sind gueltig, auch wenn der
+    # konkrete Dienst nicht in der Liste steht.
+    case "$wanted" in
+        GIT_SSH_TOKEN_*) return 0 ;;
+    esac
+
     return 1
 }
 
@@ -431,7 +617,11 @@ config_load_host_profile() {
 
     if [ -f "$profile" ]; then
         info "Server-Profil gefunden: $profile"
+        CONFIG_PROFILE_LOADED="$profile"
         config_load "$profile"
+        # Auch das Profil darf einen Wert aus der Umgebung nicht
+        # ueberschreiben - dieselbe Regel wie fuer die Basis-Config.
+        config_restore_env
     else
         debug "Kein Server-Profil für '$hostname_short' (erwartet: $profile)"
     fi
@@ -519,7 +709,12 @@ config_validate() {
         done
     fi
 
-    return $errors
+    # Rueckgabewert: 0 = alles in Ordnung, 1 = mindestens ein Fehler.
+    # Keine Fehlerzahl - das ist ein Praedikat, kein Zaehler.
+    if [ "$errors" -gt 0 ]; then
+        return 1
+    fi
+    return 0
 }
 
 # --- Ausgabe ---
@@ -540,7 +735,8 @@ config_summary() {
                INSTALL_FAIL2BAN INSTALL_CROWDSEC INSTALL_NETBIRD INSTALL_TAILSCALE \
                INSTALL_KOMODO INSTALL_PANGOLIN INSTALL_GIT_SSH INSTALL_CLAMAV \
                CREATE_BACKUP_USER CREATE_SHARED_DIR SFTP_SUDOERS ZOT_MIRRORS \
-               ZOT_ENDPOINT MAINTENANCE_DISK_MONITOR REBOOT_AT_END; do
+               ZOT_ENDPOINT MAINTENANCE_DISK_MONITOR REBOOT_AT_END \
+               MESH_VPN MESH_BIND MESH_ROLLBACK_SECONDS; do
         value="${!key:-}"
         [ -z "$value" ] && continue
         echo "     ${key}=${value}"
@@ -713,6 +909,31 @@ NETBIRD_MGMT_URL=""
 #   NETBIRD_SETUP_KEY=... sudo -E bash setup.sh --config config/setup.conf
 #NETBIRD_SETUP_KEY=""
 
+# --- Mesh-VPN: erst das Mesh, dann die Bindung ---
+# Damit der Server nach dem Setup NICHT oeffentlich erreichbar ist, laeuft
+# zuerst das Mesh-Modul (65-mesh-vpn) und bindet danach das Modul
+# 66-mesh-bind den SSH-Server auf die Mesh-IP.
+#
+# MESH_VPN      "netbird" oder "tailscale" - leer = kein Mesh-Profil.
+# MESH_BIND     "true" = sshd hoert danach nur noch auf der Mesh-IP.
+#               "false" = der Server bleibt auf allen Interfaces erreichbar.
+# MESH_ROLLBACK_SECONDS
+#               Wartezeit bis zur automatischen Ruecknahme der Bindung, falls
+#               sich niemand meldet. Ohne diesen Schutz waere ein Fehler bei
+#               der Umstellung ein Totalausfall (kein SSH mehr).
+#
+# Die Bindung erfolgt nur, wenn der Tunnel nachweislich steht (Modul 65
+# bricht sonst ab). Ohne bestaetigten Tunnel bleibt der Server erreichbar.
+#
+#MESH_VPN=""
+#MESH_BIND=false
+#MESH_ROLLBACK_SECONDS=600
+# Management-Server fuer die Erreichbarkeitspruefung im Mesh.
+#MESH_VPN_HOST=""
+# Auth-Key ist ein Secret - NICHT hier eintragen, sondern zur Laufzeit:
+#   TAILSCALE_AUTH_KEY=... sudo -E bash setup.sh --config config/setup.conf
+#TAILSCALE_AUTH_KEY=""
+
 # --- Komodo ---
 KOMODO_ENDPOINT=""
 # Passkey ist ein Secret - NICHT hier eintragen, sondern zur Laufzeit:
@@ -745,7 +966,6 @@ ZOT_DOCKER_LOGIN=true
 #ZOT_API_KEY=""
 
 # --- Wartung ---
-MAINTENANCE_DAILY_BACKUP=false
 MAINTENANCE_DISK_MONITOR=true
 MAINTENANCE_LOGROTATE=true
 
