@@ -131,6 +131,34 @@ discover_modules() {
 #   0  Auswahl erfolgreich ermittelt
 #   1  Auswahl war ungültig (z. B. unbekanntes Modul) - aufrufer MUSS abbrechen
 #   2  Keine Auswahlquelle angegeben - aufrufer DARF interaktiv nachfragen
+# Sortiert SELECTED_MODULES in die Ausfuehrungsreihenfolge.
+#
+# Wichtig: --modules und die MODULES-Liste aus der Config uebernehmen die
+# Reihenfolge, in der sie angegeben wurden. Das widerspricht dem Konzept der
+# Ordnungsnummer: "--modules pangolin,komodo" startete Pangolin vor Komodo -
+# und dem fehlte dann das Netzwerk newt_talk. Die Ausfuehrungsreihenfolge
+# ist immer die der Moduldateien.
+sort_selected_modules() {
+    local entry id ordered=()
+
+    [ ${#SELECTED_MODULES[@]} -gt 0 ] || return 0
+    [ ${#AVAILABLE_MODULES[@]} -gt 0 ] || return 0
+
+    for entry in "${AVAILABLE_MODULES[@]}"; do
+        id="$(echo "$entry" | cut -d'|' -f2)"
+        for m in "${SELECTED_MODULES[@]}"; do
+            if [ "$m" = "$id" ]; then
+                ordered+=("$id")
+                break
+            fi
+        done
+    done
+
+    [ ${#ordered[@]} -gt 0 ] || return 0
+    SELECTED_MODULES=("${ordered[@]}")
+    return 0
+}
+
 resolve_module_selection() {
     local cli_modules="$1"
 

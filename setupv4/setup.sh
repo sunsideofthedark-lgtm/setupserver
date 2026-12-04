@@ -129,15 +129,47 @@ relocate_to_setup_home() {
 
     # Programmcode wird immer aktualisiert, damit keine alten Module
     # zurückbleiben, die es in der neuen Version nicht mehr gibt.
+    #
+    # WICHTIG: lib/ und modules/ werden NUR gelöscht, wenn es unser eigener
+    # Baum ist. Zeigt SETUP_HOME auf ein fremdes Verzeichnis (z. B. /opt),
+    # lagen dort bisher auch fremde Dateien - und die wurden mitgeloescht.
+    # Der Marker ".serversetup-managed" entsteht beim ersten Aufbau und
+    # kennzeichnet den Baum als unseren.
+    local managed_marker="$SETUP_HOME/.serversetup-managed"
+    local tree_is_ours=0
+    if [ -f "$managed_marker" ]; then
+        tree_is_ours=1
+    elif [ ! -e "$SETUP_HOME/lib" ] && [ ! -e "$SETUP_HOME/modules" ]; then
+        # Frisches Ziel - noch nichts Fremdes da.
+        tree_is_ours=1
+    else
+        echo -e "${C_YELLOW}[WARNING] $SETUP_HOME enthält bereits lib/ oder modules/, ist aber kein Setup-Baum.${C_RESET}" >&2
+        echo "        Vorhandene Dateien werden NICHT gelöscht, nur ergänzt." >&2
+        echo "        Bei $SETUP_HOME/lib und $SETUP_HOME/modules können alte Einträge zurückbleiben." >&2
+    fi
+
     cp -f "$ORIGIN_DIR/setup.sh" "$SETUP_HOME/setup.sh" 2>/dev/null
+
     if [ -d "$ORIGIN_DIR/lib" ]; then
-        rm -rf "$SETUP_HOME/lib" 2>/dev/null
-        cp -r "$ORIGIN_DIR/lib" "$SETUP_HOME/lib" 2>/dev/null
+        if [ "$tree_is_ours" = "1" ]; then
+            rm -rf "$SETUP_HOME/lib" 2>/dev/null
+            cp -r "$ORIGIN_DIR/lib" "$SETUP_HOME/lib" 2>/dev/null
+        else
+            cp -rf "$ORIGIN_DIR/lib/." "$SETUP_HOME/lib/" 2>/dev/null
+        fi
     fi
     if [ -d "$ORIGIN_DIR/modules" ]; then
-        rm -rf "$SETUP_HOME/modules" 2>/dev/null
-        cp -r "$ORIGIN_DIR/modules" "$SETUP_HOME/modules" 2>/dev/null
+        if [ "$tree_is_ours" = "1" ]; then
+            rm -rf "$SETUP_HOME/modules" 2>/dev/null
+            cp -r "$ORIGIN_DIR/modules" "$SETUP_HOME/modules" 2>/dev/null
+        else
+            cp -rf "$ORIGIN_DIR/modules/." "$SETUP_HOME/modules/" 2>/dev/null
+        fi
     fi
+
+    # Ab jetzt ist der Baum unser eigener - beim naechsten Lauf darf er
+    # wieder komplett ersetzt werden.
+    : > "$managed_marker" 2>/dev/null
 
     # Konfiguration wird nur ergänzt, nie überschrieben - sie kann
     # Server-spezifische Profile enthalten, die sonst verloren gingen.
@@ -464,6 +496,12 @@ if [ $selection_rc -eq 2 ]; then
 fi
 
 [ ${#SELECTED_MODULES[@]} -eq 0 ] && fatal "Keine Module zum Ausführen ausgewählt."
+
+# Die Ausfuehrungsreihenfolge ist immer die der Moduldateien - unabhaengig
+# davon, in welcher Reihenfolge die Module benannt wurden. "--modules
+# pangolin,komodo" startete sonst Pangolin vor Komodo, und dem fehlte dann
+# das Netzwerk newt_talk.
+sort_selected_modules
 
 # --- Modulplan fuer die Oberflaeche ---
 # Der Elternprozess braucht die Liste, um die Tabelle zeichnen zu koennen -

@@ -227,21 +227,36 @@ manage_service() {
 
 # Prüft, ob ein Paket installiert ist. Zweites Argument ist eine alternative
 # Prüfmethode (z. B. ein Kommandoname), falls das Paket anders heißt.
+#
+# Wichtig: KEIN "dpkg -l | grep -q". Unter "set -o pipefail" (setup.sh) ist
+# die Ausgabe von "dpkg -l" auf einem normalen Server groesser als der
+# 64-KiB-Pipe-Puffer. "grep -q" steigt beim ersten Treffer aus, dpkg
+# bekommt SIGPIPE (Exit 141) - und die Pipeline gilt als fehlgeschlagen,
+# obwohl das Paket installiert ist. Gemessen: "bash" und "coreutils"
+# wurden als "nicht installiert" gemeldet.
+#
+# Ausserdem matchte das alte Muster "^ii.*$package " auf Namenspraefixe:
+# "libdocker.io" galt als Treffer fuer "docker.io".
 is_package_installed() {
     local package="$1"
     local alternative_check="$2"
+    local status
 
     debug "Prüfe Installation von: $package"
 
     case "$PKG_MANAGER" in
         apt)
-            dpkg -l 2>/dev/null | grep -q "^ii.*$package " && return 0
+            # dpkg-query liefert nur die Statuszeile - kein Pipe-Problem und
+            # eine exakte Namenspruefung.
+            status="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)"
+            [ "$status" = "install ok installed" ] && return 0
             ;;
         yum|dnf)
             $PKG_MANAGER list installed "$package" >/dev/null 2>&1 && return 0
             ;;
         zypper)
-            zypper se -i "$package" 2>/dev/null | grep -q "^i " && return 0
+            # zypper sucht ohne --match-exact nach Teilstrings.
+            zypper se -i --match-exact "$package" >/dev/null 2>&1 && return 0
             ;;
         pacman)
             pacman -Q "$package" >/dev/null 2>&1 && return 0
