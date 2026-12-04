@@ -228,7 +228,7 @@ section "3. Enter bestaetigt - das Setup laeuft als Kindprozess"
 # mit den Vorgaben und der Lauf endet von selbst.
 PTY_TIMEOUT=180
 run_pty $'\n' \
-    "cd $SANDBOX_DIR && stty rows 40 cols 120; bash ./setup.sh --dry-run --no-profile --non-interactive"
+    "cd $SANDBOX_DIR && stty rows 40 cols 120; bash ./setup.sh --tui --dry-run --no-profile --non-interactive"
 
 assert_contains "$PTY_OUTPUT" "setupv4 · Ausführung" \
     "Das Dashboard der Ausfuehrung erscheint"

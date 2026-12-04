@@ -7,16 +7,21 @@
 # ==============================================================================
 
 # --- Farben ---
-C_RESET='\033[0m'
-C_RED='\033[31m'
-C_GREEN='\033[32m'
-C_YELLOW='\033[33m'
-C_BLUE='\033[34m'
-C_MAGENTA='\033[35m'
-C_CYAN='\033[36m'
-C_WHITE='\033[37m'
-C_BOLD='\033[1m'
-C_DIM='\033[2m'
+# Wichtig: echte ESC-Bytes, keine literale Zeichenfolge "\033[36m".
+# "printf '%s' "$C_CYAN"" gibt die Zeichenfolge woertlich aus - die
+# Terminal-Oberflaeche schreibt ihre Zeilen mit printf und zeigte deshalb
+# Escape-Sequenzen als Text. Mit echten ESC-Bytes funktionieren beide Wege:
+# "echo -e" reicht sie durch, "printf '%s'" ebenfalls.
+C_RESET=$'\033[0m'
+C_RED=$'\033[31m'
+C_GREEN=$'\033[32m'
+C_YELLOW=$'\033[33m'
+C_BLUE=$'\033[34m'
+C_MAGENTA=$'\033[35m'
+C_CYAN=$'\033[36m'
+C_WHITE=$'\033[37m'
+C_BOLD=$'\033[1m'
+C_DIM=$'\033[2m'
 
 # --- Laufzeitflags (vom Hauptscript gesetzt) ---
 DEBUG="${DEBUG:-0}"

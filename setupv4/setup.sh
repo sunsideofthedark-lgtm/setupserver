@@ -35,8 +35,8 @@ SETUP_VERSION="4.0.0"
 SETUP_HOME="${SETUP_HOME:-/opt/serversetup}"
 ORIGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-C_RESET='\033[0m'
-C_RED='\033[31m'
+C_RESET=$'\033[0m'
+C_RED=$'\033[31m'
 
 usage() {
     cat << EOF
@@ -160,6 +160,7 @@ CHECK_REBOOT=""
 USE_PROFILE=1
 DO_RELOCATE=1
 DO_TUI=0
+TUI_EXPLICIT=0
 
 # Der Kindprozess der Oberflaeche fuehrt das Setup ohne weitere Oberflaeche
 # aus - die Auswahl steht bereits in der Umgebung.
@@ -193,7 +194,7 @@ while [ $# -gt 0 ]; do
       --audit)            SHOW_AUDIT=1; shift ;;
         --check-reboot)     CHECK_REBOOT=1; shift ;;
         --init)             DO_INIT=1; shift ;;
-        --tui)              DO_TUI=1; shift ;;
+        --tui)              DO_TUI=1; TUI_EXPLICIT=1; shift ;;
         --no-tui)           DO_TUI=0; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  echo "Unbekannte Option: $1" >&2; usage; exit 1 ;;
@@ -355,7 +356,21 @@ fi
 # Der Elternprozess uebernimmt die Auswahl und startet das Setup als Kind.
 # Das Kind laeuft mit TUI_CHILD=1 und ueberspringt die Menues - die Auswahl
 # steht bereits in den Schalter-Variablen der Umgebung.
-if [ "$DO_TUI" = "1" ] && [ "$TUI_CHILD" != "1" ]; then
+#
+# WICHTIG: Die Oberflaeche darf NUR laufen, wenn wirklich ein kompletter,
+# interaktiver Durchlauf gewollt ist. Die reinen Abfragemodi (--status,
+# --audit, --list, --init, --check-reboot) und eine explizite Modulauswahl
+# (--modules) muessen sie immer umgehen - sonst wartet eine Statusabfrage
+# ploetzlich auf Tastatureingaben.
+#
+# --non-interactive verspricht "keine Rueckfragen". Die Automatik startet
+# deshalb keine Oberflaeche; ein ausdrueckliches --tui hat Vorrang - dann
+# gilt die Zusage fuer die Module im Kindprozess, und die Checkliste ist die
+# gewollte Bedienung.
+if [ "$DO_TUI" = "1" ] && [ "$TUI_CHILD" != "1" ] \
+   && [ -z "$SHOW_STATUS" ] && [ -z "$SHOW_AUDIT" ] && [ -z "$SHOW_LIST" ] \
+   && [ -z "$DO_INIT" ] && [ -z "$CHECK_REBOOT" ] && [ -z "$CLI_MODULES" ] \
+   && { [ "$TUI_EXPLICIT" = "1" ] || [ "$NON_INTERACTIVE" != "1" ]; }; then
     # ORIGINAL_ARGS, nicht "$@" - die Argument-Schleife hat "$@" bereits
     # leer gepoppt. Ohne die Originalargumente laeuft das Kind ohne
     # --config, ohne --dry-run und ohne Modulauswahl.

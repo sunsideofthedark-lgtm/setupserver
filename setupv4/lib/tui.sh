@@ -360,6 +360,15 @@ tui_run_child() {
         child_args+=("$arg")
     done
 
+    # Die Software-Auswahl als --set-Argumente mitgeben. Das Kind wendet sie
+    # NACH dem Laden der Config und des Server-Profils an - sonst wuerde eine
+    # vorhandene setup.conf die Auswahl des Benutzers ueberschreiben und die
+    # Checkliste waere wirkungslos.
+    local pair
+    for pair in "${SOFTWARE_SELECTION[@]}"; do
+        child_args+=("--set" "$pair")
+    done
+
     TUI_LOG="$SETUP_DIR/logs/tui-stream.log"
     TUI_PROGRESS="$SETUP_DIR/logs/tui-progress.log"
     mkdir -p "$SETUP_DIR/logs" 2>/dev/null || true
@@ -540,6 +549,9 @@ tui_run_child() {
     if [ -f "$TUI_PROGRESS" ]; then
         while IFS='|' read -r event mid mstatus mtime; do
             [ -z "$event" ] && continue
+            # Die Planzeile hat ein anderes Format (plan|id1|id2|...) und
+            # wuerde sonst als Ereignis fuer das erste Modul gelesen.
+            [ "$event" = "plan" ] && continue
             for ((m = 0; m < ${#mod_ids[@]}; m++)); do
                 [ "${mod_ids[$m]}" = "$mid" ] || continue
                 mod_status[$m]="$mstatus"
@@ -592,6 +604,16 @@ tui_run_child() {
 }
 
 # --- Gesamtablauf (TUI) ---
+# Beendet den Kindprozess, falls er noch laeuft. Wird aus dem Trap gerufen:
+# ein laufendes Kind wuerde das Setup sonst im Hintergrund weiterfuehren.
+tui_kill_child() {
+    [ -n "$TUI_CHILD_PID" ] || return 0
+    kill "$TUI_CHILD_PID" 2>/dev/null
+    wait "$TUI_CHILD_PID" 2>/dev/null
+    TUI_CHILD_PID=""
+    return 0
+}
+
 tui_main() {
     local rc=0
 
@@ -605,7 +627,11 @@ tui_main() {
     # Bricht der Benutzer mit Strg+C ab, muss der alternative Bildschirmpuffer
     # wiederhergestellt werden - sonst bleibt das Terminal im Vollbild
     # haengen und der naechste Befehl schreibt in den falschen Puffer.
-    trap 'tui_alt_off' EXIT INT TERM
+    #
+    # Ausserdem muss der Kindprozess enden: er wuerde sonst weiterlaufen und
+    # das Setup auf dem Server fortfuehren, waehrend der Benutzer schon
+    # abgebrochen hat.
+    trap 'tui_kill_child; tui_alt_off' EXIT INT TERM
 
     # Phase 1: Software auswählen
     if ! tui_select_software; then
@@ -613,6 +639,22 @@ tui_main() {
         trap - EXIT INT TERM
         return 0
     fi
+
+    # Die getroffene Auswahl als "KEY=VALUE"-Liste festhalten. Sie wird dem
+    # Kind als --set mitgegeben und ueberlebt damit das Laden einer Config.
+    SOFTWARE_SELECTION=()
+    local entry sw s
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        sw="$(echo "$entry" | cut -d'|' -f3)"
+        for s in $sw; do
+            if config_bool "$s"; then
+                SOFTWARE_SELECTION+=("${s}=true")
+            else
+                SOFTWARE_SELECTION+=("${s}=false")
+            fi
+        done
+    done < <(software_module_list)
 
     # Phase 2: Setup als Kindprozess starten und das Dashboard zeigen
     tui_run_child "$@"
